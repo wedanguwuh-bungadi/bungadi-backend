@@ -155,3 +155,62 @@ vite.config.ts.timestamp-*
 .nx/cache
 .nx/workspace-data
 .nx/migrate-runs
+
+# ==========================================
+# Custom Additions (Professional Backend)
+# ==========================================
+
+# Secrets, keys, & certificates (WAJIB untuk repo public!)
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+serviceAccountKey.json
+*-credentials.json
+.env.local
+.env.*.local
+
+# OS generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# Editor & IDE configs
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.swp
+*.swo
+*~
+
+# Temporary, local uploads, & generated test files
+tmp/
+temp/
+uploads/*
+!uploads/.gitkeep
+
+# Database dumps & backups (jangan push data asli/backup DB)
+*.dump
+*.bak
+*.sql.gz
+*.sqlite
+*.sqlite3
+*.db
+
+# Local AI assistant / personal workspace notes
+AGENTS.md
+PROGRESS.md
+CLAUDE.md
+.cursor/
+.gemini/
+

@@ -1,0 +1,24 @@
+{
+  "name": "bungadi-backend",
+  "version": "1.0.0",
+  "description": "Backend REST API &amp; real-time service (Node.js, Express, PostgreSQL, Socket.io) untuk aplikasi pemesanan QR Wedanguwuh BUNGADI.",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wedanguwuh-bungadi/bungadi-backend.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "bugs": {
+    "url": "https://github.com/wedanguwuh-bungadi/bungadi-backend/issues"
+  },
+  "homepage": "https://github.com/wedanguwuh-bungadi/bungadi-backend#readme",
+  "dependencies": {
+    "dotenv": "^18.0.10",
+    "pg": "^8.23.1"
+  }
+}
