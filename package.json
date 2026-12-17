@@ -4,6 +4,8 @@
   "description": "Backend REST API &amp; real-time service (Node.js, Express, PostgreSQL, Socket.io) untuk aplikasi pemesanan QR Wedanguwuh BUNGADI.",
   "main": "index.js",
   "scripts": {
+    "db:seed": "node db/seed.js",
+    "db:seed:history": "node db/seed-history.js",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "repository": {

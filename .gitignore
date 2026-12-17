@@ -211,6 +211,7 @@ uploads/*
 AGENTS.md
 PROGRESS.md
 CLAUDE.md
+DOCKER_GUIDE.md
 .cursor/
 .gemini/
 
