@@ -5,12 +5,26 @@ const { STAFF_ROLES } = require('../constants/auth');
 const { tableCodeParamSchema } = require('../validators/table-validator');
 const { orderCodeParamSchema } = require('../validators/order-validator');
 const {
+    createMidtransPaymentSchema,
     cashierOrderConfirmSchema,
     cashierTableConfirmSchema,
 } = require('../validators/payment-validator');
 const paymentController = require('../controllers/payment-controller');
 
 const router = express.Router();
+
+// Transaksi Midtrans sandbox, webhook notifikasi, & sinkronisasi status (publik)
+router.post(
+    '/midtrans',
+    validate(createMidtransPaymentSchema, 'body'),
+    paymentController.createMidtransPayment,
+);
+router.post('/midtrans/webhook', paymentController.handleMidtransWebhook);
+router.get(
+    '/midtrans/:order_code/status',
+    validate(orderCodeParamSchema, 'params'),
+    paymentController.checkMidtransPaymentStatus,
+);
 
 // Konfirmasi pembayaran tunai/kasir (khusus kasir & admin)
 router.post(

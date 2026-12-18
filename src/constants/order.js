@@ -26,6 +26,16 @@ const PAYMENT_STATUSES = Object.freeze({
 
 const VALID_PAYMENT_STATUSES = Object.freeze(Object.values(PAYMENT_STATUSES));
 
+const PAYMENT_RECORD_STATUSES = Object.freeze({
+    PENDING: 'pending',
+    SETTLEMENT: 'settlement',
+    CAPTURE: 'capture',
+    EXPIRE: 'expire',
+    CANCEL: 'cancel',
+    DENY: 'deny',
+    PAID: 'paid',
+});
+
 const ORDER_STATUSES = Object.freeze({
     MENUNGGU_PEMBAYARAN: 'menunggu_pembayaran',
     DITERIMA: 'diterima',
@@ -83,6 +93,7 @@ module.exports = {
     ALL_PAYMENT_METHODS,
     PAYMENT_STATUSES,
     VALID_PAYMENT_STATUSES,
+    PAYMENT_RECORD_STATUSES,
     ORDER_STATUSES,
     VALID_ORDER_STATUSES,
     KITCHEN_VISIBLE_STATUSES,
