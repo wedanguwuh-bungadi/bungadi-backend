@@ -1,8 +1,12 @@
 const express = require('express');
 const healthRoutes = require('./health-routes');
+const menuRoutes = require('./menu-routes');
+const tableRoutes = require('./table-routes');
 
 const router = express.Router();
 
 router.use('/health', healthRoutes);
+router.use('/menus', menuRoutes);
+router.use('/tables', tableRoutes);
 
 module.exports = router;
