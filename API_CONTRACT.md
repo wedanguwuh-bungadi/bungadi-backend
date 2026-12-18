@@ -762,7 +762,14 @@ Pola distribusi jam ramai (00–23 WIB) dan hari ramai (Senin–Minggu) untuk gr
 > - Frontend **tidak** memanggil layanan FastAPI secara langsung; seluruh request melewati Express (`AI_SERVICE_URL`, timeout `AI_TIMEOUT_MS=5000`).
 > - Backend wajib memvalidasi item rekomendasi AI terhadap tabel `menus` (`is_available = true`) dan menghitung ulang harga/estimasi total berdasarkan harga DB.
 > - **Graceful Degradation (Bukan Silent Failure):** Jika FastAPI lambat, offline, atau kuota habis, backend tetap mengembalikan `200 OK` agar halaman pemesanan pelanggan tidak *crash*, **disertai pesan `reply` yang jujur** bahwa Asisten AI sedang sibuk, flag `is_fallback: true`, `fallback_reason`, serta paket rekomendasi cadangan dari menu terlaris DB.
-> - Kontrak payload internal antara Express ↔ FastAPI `[Selaraskan dengan Swagger FastAPI AE (Destra & Waldi)]`.
+> - **Kontrak Internal Express ↔ FastAPI (Standar yang diterapkan `src/config/ai-client.js`):**
+>   - `POST ${AI_SERVICE_URL}/assistant` (opsional header `X-API-Key` bila `AI_SERVICE_API_KEY` diisi):
+>     - Express mengirim `{ prompt, people, budget, preferences, excluded, available_menus }` (daftar menu `is_available = true` langsung dari DB agar AI tidak merekomendasikan menu habis).
+>     - FastAPI mengembalikan `{ reply, recommended_items: [{ menu_id, menu_code?, menu_name?, quantity, reason }], is_off_topic, is_fallback?, fallback_reason? }` (boleh langsung maupun terbungkus `{ data: ... }`).
+>   - `GET ${AI_SERVICE_URL}/predictions/top-menus?horizon=1m|3m&limit=10`:
+>     - FastAPI mengembalikan `{ horizon, predictions: [{ menu_id, menu_code?, menu_name?, predicted_qty, confidence }] }`.
+>   - `GET ${AI_SERVICE_URL}/predictions/busy-hours?horizon=1m|3m`:
+>     - FastAPI mengembalikan `{ horizon, predictions_hourly: [{ hour, predicted_orders, crowd_level }], predictions_daily: [{ day_of_week, day_name, predicted_orders, crowd_level }] }`.
 
 #### `POST /api/v1/ai/assistant` *(Publik — dengan rate limit ringan)*
 
@@ -826,6 +833,7 @@ Prediksi menu paling laris untuk periode 1 bulan atau 3 bulan ke depan (dari Fas
       "horizon": "1m",
       "note": "Prediksi berdasarkan data simulasi",
       "is_fallback": false,
+      "fallback_reason": null,
       "predictions": [
         {
           "menu_id": "660e8400-e29b-41d4-a716-446655440001",
@@ -854,6 +862,7 @@ Prediksi jam & hari ramai ke depan untuk perencanaan staf & stok warung oleh adm
       "horizon": "1m",
       "note": "Prediksi berdasarkan data simulasi",
       "is_fallback": false,
+      "fallback_reason": null,
       "predictions_hourly": [
         { "hour": 19, "label": "19:00", "predicted_orders": 52, "crowd_level": "ramai" }
       ],
@@ -869,7 +878,46 @@ Prediksi jam & hari ramai ke depan untuk perencanaan staf & stok warung oleh adm
 Melihat log riwayat permintaan & tingkat fallback Asisten Menu AI dari tabel `assistant_history`.
 
 - **Query Params:** `page` (default `1`), `limit` (default `20`), `is_fallback` (`true` | `false`, opsional).
-- **Response `200 OK`:** Daftar riwayat `assistant_history` beserta metadata pagination.
+- **Response `200 OK`:**
+  ```json
+  {
+    "status": "success",
+    "message": "Riwayat Asisten Menu AI berhasil diambil.",
+    "data": {
+      "summary": {
+        "total_requests": 25,
+        "fallback_count": 3,
+        "fallback_rate": 0.12
+      },
+      "items": [
+        {
+          "id": "aa0e8400-e29b-41d4-a716-446655440001",
+          "table_id": "550e8400-e29b-41d4-a716-446655440001",
+          "table_code": "M01",
+          "table_name": "Meja 1",
+          "prompt": "Rekomendasi makan siang untuk 4 orang",
+          "people": 4,
+          "budget": 100000,
+          "preferences": ["hangat"],
+          "excluded": ["pedas"],
+          "reply": "...",
+          "recommended_items": [],
+          "estimated_total": 96000,
+          "is_fallback": false,
+          "is_off_topic": false,
+          "latency_ms": 1180,
+          "created_at": "2026-12-18T14:00:00.000Z"
+        }
+      ],
+      "pagination": {
+        "page": 1,
+        "limit": 20,
+        "total": 25,
+        "total_pages": 2
+      }
+    }
+  }
+  ```
 
 ---
 
@@ -1025,4 +1073,4 @@ Jika koneksi Socket.io terputus sementara di HP pelanggan atau dashboard staf, F
   - Tab menu utama `makanan` / `minuman` / `snack` dengan sub-filter 6 kategori resmi DB; tombol aksi status mengikuti aturan `payment_status === 'lunas'`.
   - Terapkan koneksi `Socket.io` (JWT handshake untuk `kasir`/`dapur`/`admin`, `join:table` / `join:order` untuk pelanggan) + fallback polling.
 - **AI Engine (Destra & Waldi):**
-  - Sepakati skema request/response internal Express ↔ FastAPI untuk Asisten Menu (`POST`), Prediksi Menu Laris (`GET`), dan Prediksi Jam Ramai (`GET`) sebelum implementasi milestone `[AI-Proxy]`.
+  - Implementasikan endpoint FastAPI sesuai kontrak internal di bagian 4.2 (`POST /assistant`, `GET /predictions/top-menus`, `GET /predictions/busy-hours`) dan kirim URL deploy/Swagger-nya agar tinggal diisi pada `AI_SERVICE_URL`.

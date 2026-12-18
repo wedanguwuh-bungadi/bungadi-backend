@@ -7,6 +7,7 @@ const tableRoutes = require('./table-routes');
 const orderRoutes = require('./order-routes');
 const paymentRoutes = require('./payment-routes');
 const analyticsRoutes = require('./analytics-routes');
+const aiRoutes = require('./ai-routes');
 
 const router = express.Router();
 
@@ -18,5 +19,6 @@ router.use('/tables', tableRoutes);
 router.use('/orders', orderRoutes);
 router.use('/payments', paymentRoutes);
 router.use('/analytics', analyticsRoutes);
+router.use('/ai', aiRoutes);
 
 module.exports = router;
