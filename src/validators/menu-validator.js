@@ -170,6 +170,7 @@ const updateMenuAvailabilitySchema = Joi.object({
 });
 
 module.exports = {
+    parseCategoryList,
     listMenusQuerySchema,
     createMenuSchema,
     updateMenuSchema,
