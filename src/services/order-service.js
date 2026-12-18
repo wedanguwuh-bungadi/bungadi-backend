@@ -332,9 +332,9 @@ async function createOrder(payload) {
             });
         }
 
-        const now = new Date();
-        const nowIso = now.toISOString();
-        const orderCode = await generateNextOrderCode(client, now);
+        // Ambil timestamp setelah advisory lock diperoleh agar created_at selalu berurutan sesuai order_code
+        const orderCode = await generateNextOrderCode(client, new Date());
+        const nowIso = new Date().toISOString();
         const initialHistory = [{ status: ORDER_STATUSES.MENUNGGU_PEMBAYARAN, at: nowIso }];
         const customerName =
             typeof payload.customer_name === 'string' ? payload.customer_name.trim() : '';
