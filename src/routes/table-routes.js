@@ -10,7 +10,9 @@ const {
     updateTableSchema,
     tableQrQuerySchema,
 } = require('../validators/table-validator');
+const { listTableOrdersQuerySchema } = require('../validators/order-validator');
 const tableController = require('../controllers/table-controller');
+const orderController = require('../controllers/order-controller');
 
 const router = express.Router();
 
@@ -46,7 +48,13 @@ router.patch(
     tableController.updateTable,
 );
 
-// Endpoint publik validasi QR meja
+// Endpoint publik validasi QR meja & pelacakan pesanan bersama per meja
+router.get(
+    '/:code/orders',
+    validate(tableCodeParamSchema, 'params'),
+    validate(listTableOrdersQuerySchema, 'query'),
+    orderController.getTableOrders,
+);
 router.get('/:code', validate(tableCodeParamSchema, 'params'), tableController.validateTableByCode);
 
 module.exports = router;

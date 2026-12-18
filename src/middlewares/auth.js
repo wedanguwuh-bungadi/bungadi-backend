@@ -1,21 +1,8 @@
 const pool = require('../config/db');
 const AppError = require('../utils/app-error');
-const { verifyAccessToken } = require('../utils/jwt');
+const { verifyAccessToken, extractBearerToken } = require('../utils/jwt');
 const { isValidUuid } = require('../validators/common-validator');
 const { formatUser } = require('../services/user-service');
-
-function extractBearerToken(authHeader) {
-    if (typeof authHeader !== 'string') {
-        return null;
-    }
-
-    const parts = authHeader.trim().split(/\s+/);
-    if (parts.length !== 2 || parts[0].toLowerCase() !== 'bearer' || !parts[1]) {
-        return null;
-    }
-
-    return parts[1];
-}
 
 /**
  * Memverifikasi JWT Bearer dan memuat profil staf aktif dari database ke req.user.

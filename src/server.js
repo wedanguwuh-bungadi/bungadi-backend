@@ -2,9 +2,11 @@ require('dotenv').config();
 const http = require('http');
 const app = require('./app');
 const pool = require('./config/db');
+const { initSocket } = require('./socket');
 
 const PORT = Number(process.env.PORT) || 3000;
 const server = http.createServer(app);
+const io = initSocket(server, app);
 
 async function startServer() {
     try {
@@ -21,7 +23,7 @@ async function startServer() {
 
 function shutdown(signal) {
     console.log(`Menerima ${signal}, menutup server...`);
-    server.close(async () => {
+    io.close(async () => {
         await pool.end();
         process.exit(0);
     });
