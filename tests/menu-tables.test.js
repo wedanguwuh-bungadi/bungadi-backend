@@ -4,9 +4,22 @@ const http = require('node:http');
 
 process.env.CORS_ORIGIN = 'http://localhost:5173';
 process.env.FRONTEND_URL = 'http://localhost:5173/';
+process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-jwt-secret-untuk-unit-test-bungadi-32chars';
 
 const pool = require('../src/config/db');
 const app = require('../src/app');
+const { signAccessToken } = require('../src/utils/jwt');
+
+const TEST_ADMIN_USER = {
+    id: '110e8400-e29b-41d4-a716-446655440001',
+    username: 'admin',
+    name: 'Admin BUNGADI',
+    role: 'admin',
+    is_active: true,
+};
+
+const { token: ADMIN_TOKEN } = signAccessToken(TEST_ADMIN_USER);
+const ADMIN_AUTH_HEADER = { Authorization: `Bearer ${ADMIN_TOKEN}` };
 
 function startTestServer() {
     return new Promise((resolve) => {
@@ -167,29 +180,41 @@ test('Milestone [Menu-Tables] endpoints menus, tables, dan QR code', async (t) =
             { id: '550e8400-e29b-41d4-a716-446655440002', code: 'M02', name: 'Meja 2', is_active: false },
         ];
 
-        pool.query = async (_sql, params) => {
+        pool.query = async (sql, params) => {
+            if (sql.includes('FROM users WHERE id = $1')) {
+                return { rows: [TEST_ADMIN_USER] };
+            }
             if (params && params.length === 1) {
                 return { rows: tables.filter((item) => item.is_active === params[0]) };
             }
             return { rows: tables };
         };
 
-        const allRes = await fetch(`${baseUrl}/api/v1/tables`);
+        const allRes = await fetch(`${baseUrl}/api/v1/tables`, {
+            headers: ADMIN_AUTH_HEADER,
+        });
         const allBody = await allRes.json();
         assert.equal(allRes.status, 200);
         assert.equal(allBody.data.tables.length, 2);
 
-        const activeRes = await fetch(`${baseUrl}/api/v1/tables?is_active=true`);
+        const activeRes = await fetch(`${baseUrl}/api/v1/tables?is_active=true`, {
+            headers: ADMIN_AUTH_HEADER,
+        });
         const activeBody = await activeRes.json();
         assert.equal(activeRes.status, 200);
         assert.equal(activeBody.data.tables.length, 1);
 
-        const badRes = await fetch(`${baseUrl}/api/v1/tables?is_active=bukanbool`);
+        const badRes = await fetch(`${baseUrl}/api/v1/tables?is_active=bukanbool`, {
+            headers: ADMIN_AUTH_HEADER,
+        });
         assert.equal(badRes.status, 400);
     });
 
     await t.test('POST /api/v1/tables membuat meja baru, menormalkan kode, dan menolak duplikat/invalid', async () => {
         pool.query = async (sql, params) => {
+            if (sql.includes('FROM users WHERE id = $1')) {
+                return { rows: [TEST_ADMIN_USER] };
+            }
             if (sql.startsWith('SELECT id FROM tables')) {
                 return params[0] === 'M01' ? { rows: [{ id: 'existing' }] } : { rows: [] };
             }
@@ -209,7 +234,7 @@ test('Milestone [Menu-Tables] endpoints menus, tables, dan QR code', async (t) =
 
         const createRes = await fetch(`${baseUrl}/api/v1/tables`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...ADMIN_AUTH_HEADER },
             body: JSON.stringify({ code: 'm19', name: 'Meja 19' }),
         });
         const createBody = await createRes.json();
@@ -219,14 +244,14 @@ test('Milestone [Menu-Tables] endpoints menus, tables, dan QR code', async (t) =
 
         const dupRes = await fetch(`${baseUrl}/api/v1/tables`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...ADMIN_AUTH_HEADER },
             body: JSON.stringify({ code: 'M01', name: 'Meja 1' }),
         });
         assert.equal(dupRes.status, 409);
 
         const invalidRes = await fetch(`${baseUrl}/api/v1/tables`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...ADMIN_AUTH_HEADER },
             body: JSON.stringify({ code: 'M 19', name: '' }),
         });
         const invalidBody = await invalidRes.json();
@@ -239,6 +264,9 @@ test('Milestone [Menu-Tables] endpoints menus, tables, dan QR code', async (t) =
         const tableId = '550e8400-e29b-41d4-a716-446655440001';
 
         pool.query = async (sql, params) => {
+            if (sql.includes('FROM users WHERE id = $1')) {
+                return { rows: [TEST_ADMIN_USER] };
+            }
             if (sql.startsWith('SELECT id FROM tables')) {
                 return params[0] === tableId ? { rows: [{ id: tableId }] } : { rows: [] };
             }
@@ -258,7 +286,7 @@ test('Milestone [Menu-Tables] endpoints menus, tables, dan QR code', async (t) =
 
         const okRes = await fetch(`${baseUrl}/api/v1/tables/${tableId}`, {
             method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...ADMIN_AUTH_HEADER },
             body: JSON.stringify({ name: 'Meja VIP 1', is_active: false }),
         });
         const okBody = await okRes.json();
@@ -268,21 +296,21 @@ test('Milestone [Menu-Tables] endpoints menus, tables, dan QR code', async (t) =
 
         const emptyBodyRes = await fetch(`${baseUrl}/api/v1/tables/${tableId}`, {
             method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...ADMIN_AUTH_HEADER },
             body: JSON.stringify({}),
         });
         assert.equal(emptyBodyRes.status, 422);
 
         const badUuidRes = await fetch(`${baseUrl}/api/v1/tables/bukan-uuid`, {
             method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...ADMIN_AUTH_HEADER },
             body: JSON.stringify({ is_active: true }),
         });
         assert.equal(badUuidRes.status, 400);
 
         const notFoundRes = await fetch(`${baseUrl}/api/v1/tables/550e8400-e29b-41d4-a716-446655440999`, {
             method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...ADMIN_AUTH_HEADER },
             body: JSON.stringify({ is_active: true }),
         });
         assert.equal(notFoundRes.status, 404);
@@ -291,29 +319,40 @@ test('Milestone [Menu-Tables] endpoints menus, tables, dan QR code', async (t) =
     await t.test('GET /api/v1/tables/:id/qr menghasilkan JSON data URL dan PNG binary', async () => {
         const tableId = '550e8400-e29b-41d4-a716-446655440001';
 
-        pool.query = async (_sql, params) => {
+        pool.query = async (sql, params) => {
+            if (sql.includes('FROM users WHERE id = $1')) {
+                return { rows: [TEST_ADMIN_USER] };
+            }
             if (params[0] === tableId) {
                 return { rows: [{ id: tableId, code: 'M01', name: 'Meja 1', is_active: true }] };
             }
             return { rows: [] };
         };
 
-        const jsonRes = await fetch(`${baseUrl}/api/v1/tables/${tableId}/qr`);
+        const jsonRes = await fetch(`${baseUrl}/api/v1/tables/${tableId}/qr`, {
+            headers: ADMIN_AUTH_HEADER,
+        });
         const jsonBody = await jsonRes.json();
         assert.equal(jsonRes.status, 200);
         assert.equal(jsonBody.data.target_url, 'http://localhost:5173/menu?table=M01');
         assert.ok(jsonBody.data.qr_data_url.startsWith('data:image/png;base64,'));
 
-        const pngRes = await fetch(`${baseUrl}/api/v1/tables/${tableId}/qr?format=png`);
+        const pngRes = await fetch(`${baseUrl}/api/v1/tables/${tableId}/qr?format=png`, {
+            headers: ADMIN_AUTH_HEADER,
+        });
         const pngBuffer = Buffer.from(await pngRes.arrayBuffer());
         assert.equal(pngRes.status, 200);
         assert.equal(pngRes.headers.get('content-type'), 'image/png');
         assert.deepEqual(pngBuffer.subarray(0, 4), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
 
-        const badFormatRes = await fetch(`${baseUrl}/api/v1/tables/${tableId}/qr?format=svg`);
+        const badFormatRes = await fetch(`${baseUrl}/api/v1/tables/${tableId}/qr?format=svg`, {
+            headers: ADMIN_AUTH_HEADER,
+        });
         assert.equal(badFormatRes.status, 400);
 
-        const notFoundRes = await fetch(`${baseUrl}/api/v1/tables/550e8400-e29b-41d4-a716-446655440999/qr`);
+        const notFoundRes = await fetch(`${baseUrl}/api/v1/tables/550e8400-e29b-41d4-a716-446655440999/qr`, {
+            headers: ADMIN_AUTH_HEADER,
+        });
         assert.equal(notFoundRes.status, 404);
     });
 
@@ -397,6 +436,9 @@ test('Milestone [Menu-Tables] endpoints menus, tables, dan QR code', async (t) =
 
     await t.test('POST /api/v1/menus membuat menu baru, auto-generate kode/slug, dan menolak input invalid', async () => {
         pool.query = async (sql, params) => {
+            if (sql.includes('FROM users WHERE id = $1')) {
+                return { rows: [TEST_ADMIN_USER] };
+            }
             if (sql.includes('MAX(SUBSTRING(menu_code')) {
                 return { rows: [{ max_num: 68 }] };
             }
@@ -434,7 +476,7 @@ test('Milestone [Menu-Tables] endpoints menus, tables, dan QR code', async (t) =
 
         const createRes = await fetch(`${baseUrl}/api/v1/menus`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...ADMIN_AUTH_HEADER },
             body: JSON.stringify({
                 name: 'Tahu Walik',
                 category: 'Snack',
@@ -451,7 +493,7 @@ test('Milestone [Menu-Tables] endpoints menus, tables, dan QR code', async (t) =
 
         const dupCodeRes = await fetch(`${baseUrl}/api/v1/menus`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...ADMIN_AUTH_HEADER },
             body: JSON.stringify({
                 menu_code: 'MNU024',
                 name: 'Menu Duplikat',
@@ -463,7 +505,7 @@ test('Milestone [Menu-Tables] endpoints menus, tables, dan QR code', async (t) =
 
         const invalidRes = await fetch(`${baseUrl}/api/v1/menus`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...ADMIN_AUTH_HEADER },
             body: JSON.stringify({
                 name: '',
                 category: 'Dessert',
@@ -488,6 +530,9 @@ test('Milestone [Menu-Tables] endpoints menus, tables, dan QR code', async (t) =
         });
 
         pool.query = async (sql, params) => {
+            if (sql.includes('FROM users WHERE id = $1')) {
+                return { rows: [TEST_ADMIN_USER] };
+            }
             if (sql.startsWith('SELECT id FROM menus WHERE id = $1')) {
                 return params[0] === targetMenu.id ? { rows: [{ id: targetMenu.id }] } : { rows: [] };
             }
@@ -522,7 +567,7 @@ test('Milestone [Menu-Tables] endpoints menus, tables, dan QR code', async (t) =
 
         const patchRes = await fetch(`${baseUrl}/api/v1/menus/${targetMenu.id}`, {
             method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...ADMIN_AUTH_HEADER },
             body: JSON.stringify({ price: 18000, image_url: '' }),
         });
         const patchBody = await patchRes.json();
@@ -532,7 +577,7 @@ test('Milestone [Menu-Tables] endpoints menus, tables, dan QR code', async (t) =
 
         const availRes = await fetch(`${baseUrl}/api/v1/menus/${targetMenu.id}/availability`, {
             method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...ADMIN_AUTH_HEADER },
             body: JSON.stringify({ is_available: false }),
         });
         const availBody = await availRes.json();
@@ -545,13 +590,14 @@ test('Milestone [Menu-Tables] endpoints menus, tables, dan QR code', async (t) =
 
         const badAvailRes = await fetch(`${baseUrl}/api/v1/menus/${targetMenu.id}/availability`, {
             method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...ADMIN_AUTH_HEADER },
             body: JSON.stringify({}),
         });
         assert.equal(badAvailRes.status, 422);
 
         const delRes = await fetch(`${baseUrl}/api/v1/menus/${targetMenu.id}`, {
             method: 'DELETE',
+            headers: ADMIN_AUTH_HEADER,
         });
         const delBody = await delRes.json();
         assert.equal(delRes.status, 200);
@@ -559,6 +605,7 @@ test('Milestone [Menu-Tables] endpoints menus, tables, dan QR code', async (t) =
 
         const missingDelRes = await fetch(`${baseUrl}/api/v1/menus/660e8400-e29b-41d4-a716-446655440999`, {
             method: 'DELETE',
+            headers: ADMIN_AUTH_HEADER,
         });
         assert.equal(missingDelRes.status, 404);
     });

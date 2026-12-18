@@ -1,5 +1,7 @@
 const express = require('express');
 const validate = require('../middlewares/validate');
+const { authenticate, authorize } = require('../middlewares/auth');
+const { STAFF_ROLES } = require('../constants/auth');
 const { uuidParamSchema } = require('../validators/common-validator');
 const {
     tableCodeParamSchema,
@@ -12,17 +14,33 @@ const tableController = require('../controllers/table-controller');
 
 const router = express.Router();
 
-// Endpoint staf/admin (proteksi JWT + RBAC akan ditambahkan di milestone [Auth-RBAC])
-router.get('/', validate(listTablesQuerySchema, 'query'), tableController.getTables);
-router.post('/', validate(createTableSchema, 'body'), tableController.createTable);
+// Endpoint staf/admin (dilindungi JWT + RBAC)
+router.get(
+    '/',
+    authenticate,
+    authorize(STAFF_ROLES.ADMIN, STAFF_ROLES.KASIR),
+    validate(listTablesQuerySchema, 'query'),
+    tableController.getTables,
+);
+router.post(
+    '/',
+    authenticate,
+    authorize(STAFF_ROLES.ADMIN),
+    validate(createTableSchema, 'body'),
+    tableController.createTable,
+);
 router.get(
     '/:id/qr',
+    authenticate,
+    authorize(STAFF_ROLES.ADMIN),
     validate(uuidParamSchema, 'params'),
     validate(tableQrQuerySchema, 'query'),
     tableController.getTableQr,
 );
 router.patch(
     '/:id',
+    authenticate,
+    authorize(STAFF_ROLES.ADMIN),
     validate(uuidParamSchema, 'params'),
     validate(updateTableSchema, 'body'),
     tableController.updateTable,
