@@ -8,6 +8,7 @@
         "db:seed": "node db/seed.js",
         "db:seed:history": "node db/seed-history.js",
         "test": "node --test",
+        "test:e2e": "node tests/e2e-live.js",
         "start": "node src/server.js",
         "dev": "nodemon src/server.js"
     },
