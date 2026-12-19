@@ -7,7 +7,6 @@ const {
     createOrderSchema,
     orderCodeParamSchema,
     updatePaymentMethodSchema,
-    updateOrderSplitSchema,
     listOrdersQuerySchema,
     updateOrderStatusSchema,
 } = require('../validators/order-validator');
@@ -23,12 +22,6 @@ router.patch(
     validate(orderCodeParamSchema, 'params'),
     validate(updatePaymentMethodSchema, 'body'),
     orderController.updatePaymentMethod,
-);
-router.patch(
-    '/:order_code/split',
-    validate(orderCodeParamSchema, 'params'),
-    validate(updateOrderSplitSchema, 'body'),
-    orderController.updateOrderSplit,
 );
 
 // Endpoint operasional staf (JWT + RBAC)

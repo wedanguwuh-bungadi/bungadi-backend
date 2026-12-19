@@ -193,7 +193,6 @@ Menampilkan daftar pesanan **live yang masih aktif** pada meja tertentu agar beb
           "payment_method": "kasir",
           "payment_status": "lunas",
           "order_status": "diproses",
-          "pay_separately": false,
           "total_amount": 45000,
           "items": [
             {
@@ -322,7 +321,6 @@ Membuat pesanan baru dari pelanggan (makan di meja atau bungkus).
     "note": "Mohon antar minuman dulu",
     "packaging_type": null,
     "payment_method": "midtrans",
-    "pay_separately": false,
     "items": [
       {
         "menu_id": "660e8400-e29b-41d4-a716-446655440003",
@@ -333,7 +331,7 @@ Membuat pesanan baru dari pelanggan (makan di meja atau bungkus).
     ]
   }
   ```
-  - Field opsional: `customer_name` (default `""`), `guest_count` (default `1`), `note` (default `""`), `packaging_type` (khusus `bungkus`, opsional), `pay_separately` (boolean, default `false`; dipaksa `false` untuk `order_type = 'bungkus'`), `items[].variant_name` (`null` jika menu tanpa varian), `items[].note` (default `""`).
+  - Field opsional: `customer_name` (default `""`), `guest_count` (default `1`), `note` (default `""`), `packaging_type` (khusus `bungkus`, opsional), `items[].variant_name` (`null` jika menu tanpa varian), `items[].note` (default `""`).
   - Nilai `payment_method` yang diterima dari pelanggan: `"midtrans"` | `"kasir"`.
 
 - **Response `201 Created`:**
@@ -358,7 +356,6 @@ Membuat pesanan baru dari pelanggan (makan di meja atau bungkus).
       "payment_method": "midtrans",
       "payment_status": "belum_bayar",
       "order_status": "menunggu_pembayaran",
-      "pay_separately": false,
       "total_amount": 26000,
       "items": [
         {
@@ -394,6 +391,50 @@ Melacak detail dan status terkini suatu pesanan berdasarkan `order_code` (atau U
 - **Path Param:** `order_code` (`string`, contoh `ORD-20261217-0002`)
 - **Response `200 OK`:** Struktur objek order lengkap seperti response `POST /api/v1/orders` (disertai `paid_at` dan info transaksi pembayaran ringkas jika ada).
 - **Response `404 Not Found`:** Pesanan tidak ditemukan.
+
+---
+
+### 2.5 Group Order per Meja via Link Undangan (`/group-orders/*`) *(Publik)*
+
+Alur pemesanan rombongan berbasis **link undangan terisolasi**:
+- Pelanggan yang scan QR meja sendiri **tidak** otomatis masuk ke group order siapa pun.
+- Satu orang (host) membuat sesi group order dan membagikan `share_url` (`${FRONTEND_URL}/menu?table=<table_code>&group=<group_code>`).
+- Anggota yang membuka link tersebut bergabung, memilih menu (terlihat langsung oleh seluruh anggota grup), lalu menandai dirinya selesai memilih (`is_ready = true`).
+- Tombol lanjut pembayaran hanya aktif (`can_checkout = true`) jika **seluruh anggota grup berstatus `is_ready = true`** dan minimal ada 1 menu terpilih; **hanya host** yang dapat mengeluarkan anggota lain atau melanjutkan checkout menjadi **1 pesanan resmi** (`orders` + `order_items`).
+- Operasi anggota/host wajib mengirim header **`X-Group-Member-Token: <member_token>`** yang diperoleh saat membuat atau bergabung ke group order.
+
+#### `POST /api/v1/group-orders` *(Membuat Sesi Group Order — Host)*
+
+- **Request Body:** `{ "table_code": "M01", "host_name": "Arya" }` *(mendukung `table_id` UUID atau `table_code`)*.
+- **Response `201 Created`:** Mengembalikan `{ group_order, member, member_token }` (berisi `group_code`, `share_url`, `can_checkout`, daftar `members`, `expires_at`).
+
+#### `GET /api/v1/group-orders/:group_code` *(Detail Sesi Group Order)*
+
+- **Header Opsional:** `X-Group-Member-Token` untuk menyertakan `current_member`.
+- **Response `200 OK`:** Snapshot lengkap `group_order` (`status`, `table`, `can_checkout`, `all_members_ready`, `ready_count`, `member_count`, `total_items`, `total_amount`, `members[].items`, `order` jika sudah checkout).
+
+#### `POST /api/v1/group-orders/:group_code/join` *(Gabung via Link)*
+
+- **Request Body:** `{ "name": "Budi" }` *(idempoten jika membawa header `X-Group-Member-Token` yang sudah terdaftar pada grup ini)*.
+- **Response `201 Created`:** `{ group_order, member, member_token }`. Emit Socket.io `group_order:updated`.
+
+#### Kelola Menu & Status Siap Anggota *(Wajib Header `X-Group-Member-Token`)*
+
+- **`POST /api/v1/group-orders/:group_code/items`** — Tambah 1 item (`{ menu_id, variant_name, quantity, note, is_ready? }`). Response `201 Created` (`group_order` terbaru).
+- **`PUT /api/v1/group-orders/:group_code/my-items`** — Simpan/ganti seluruh item milik anggota dalam satu kali kirim (`{ items: [...], is_ready? }`, default `is_ready = true` jika `items` tidak kosong). Response `200 OK`.
+- **`PATCH /api/v1/group-orders/:group_code/items/:item_id`** — Ubah `variant_name`, `quantity`, atau `note` item milik sendiri (`403` jika milik anggota lain).
+- **`DELETE /api/v1/group-orders/:group_code/items/:item_id`** — Hapus item milik sendiri (`403` jika milik anggota lain).
+- **`PATCH /api/v1/group-orders/:group_code/ready`** — Ubah status selesai memilih (`{ "is_ready": true | false }`).
+- Seluruh aksi di atas memancarkan `group_order:updated` ke room `group:<group_code>`.
+
+#### Kontrol Host & Checkout ke Pembayaran *(Khusus `is_host = true` via `X-Group-Member-Token`)*
+
+- **`DELETE /api/v1/group-orders/:group_code/members/:member_id`** — Mengeluarkan anggota dari grup (ikut menghapus itemnya; `403` jika bukan host; `400` jika mencoba mengeluarkan diri sendiri). Emit `group_order:member_removed` & `group_order:updated`.
+- **`POST /api/v1/group-orders/:group_code/cancel`** — Membatalkan sesi group order (`open` → `cancelled`).
+- **`POST /api/v1/group-orders/:group_code/checkout`** — Mengubah seluruh item grup menjadi **1 order resmi** (`POST /orders` internal) lalu siap dibayar lewat Midtrans atau Kasir:
+  - **Request Body:** `{ "payment_method": "midtrans" | "kasir", "customer_name"?: "...", "note"?: "..." }`
+  - **Aturan Wajib:** `403` jika bukan host, `409` jika masih ada anggota dengan `is_ready = false`, `422` jika total item kosong atau ada menu habis.
+  - **Response `201 Created`:** `{ group_order, order }`, serta memancarkan `order:created` dan `group_order:checked_out`.
 
 ---
 
@@ -478,22 +519,6 @@ Mengubah metode bayar pesanan yang **belum lunas** (misalnya pelanggan batal bay
 - **Response `200 OK`:** Objek order terbaru.
 - **Error:** `404` (order tidak ada), `409` (order sudah `lunas` atau `dibatalkan`), `422` (metode tidak valid).
 
-#### `PATCH /api/v1/orders/:order_code/split` *(Publik)*
-
-Mengubah pilihan pembayaran grup (`pay_separately = false`) vs bayar sendiri (`pay_separately = true`) pada pesanan meja yang belum dibayar.
-
-- **Aturan Bisnis:**
-  - Hanya berlaku untuk pesanan `order_type = 'meja'` dengan `payment_status != 'lunas'` dan `order_status = 'menunggu_pembayaran'`.
-  - Setelah berhasil, backend memancarkan event Socket.io `order:split_updated` ke room `table:<code>`, `order:<order_code>`, dan `cashier`.
-- **Request Body:**
-  ```json
-  {
-    "pay_separately": true
-  }
-  ```
-- **Response `200 OK`:** Objek order lengkap terbaru (sama dengan `GET /api/v1/orders/:order_code`).
-- **Error:** `404` (order tidak ada), `409` (`"Pesanan sudah dibayar, pilihan bayar tidak bisa diubah."` / bukan pesanan meja / sudah dibatalkan), `422` (`pay_separately` tidak valid).
-
 #### `POST /api/v1/payments/midtrans` *(Publik)*
 
 Membuat transaksi pembayaran Midtrans Sandbox (Snap / QRIS) dengan **batas waktu bayar (countdown) 5 menit**.
@@ -526,49 +551,9 @@ Membuat transaksi pembayaran Midtrans Sandbox (Snap / QRIS) dengan **batas waktu
   ```
 - **Error:** `404` (order tidak ada), `409` (order sudah `lunas` atau `dibatalkan`), `502` (Midtrans sandbox gagal).
 
-#### `POST /api/v1/payments/midtrans/table/:code` *(Publik)*
-
-Membuat satu transaksi Midtrans Snap gabungan untuk seluruh pesanan grup (`pay_separately = false`, `order_status = 'menunggu_pembayaran'`, `payment_status != 'lunas'`) pada satu meja.
-
-- **Path Param:** `code` (`string`, contoh `M01`)
-- **Response `201 Created`:**
-  ```json
-  {
-    "status": "success",
-    "message": "Transaksi Midtrans grup berhasil dibuat.",
-    "data": {
-      "group_payment_code": "GRP-M01-20261219-0001",
-      "order_codes": ["ORD-20261219-0001", "ORD-20261219-0002"],
-      "total_amount": 45000,
-      "snap_token": "66e4fa55-fdac-4ef9-91b5-733b97d1b86c",
-      "redirect_url": "https://app.sandbox.midtrans.com/snap/v2/vtweb/66e4fa55-fdac-4ef9-91b5-733b97d1b86c",
-      "expires_at": "2026-12-19T12:15:00.000Z"
-    }
-  }
-  ```
-- **Error:** `404` (meja tidak ditemukan), `409` (`"Tidak ada tagihan grup di meja ini."`), `502` (Midtrans sandbox gagal).
-
-#### `GET /api/v1/payments/midtrans/table-payments/:group_payment_code/status` *(Publik)*
-
-Mengecek ulang status transaksi grup Midtrans langsung ke Midtrans Status API dan menyinkronkan seluruh pesanan pada grup tersebut. Jika `settlement`/`capture`, semua pesanan grup menjadi `lunas` + `diterima` dan memancarkan `order:paid`.
-
-- **Response `200 OK`:**
-  ```json
-  {
-    "status": "success",
-    "message": "Status pembayaran grup berhasil disinkronkan.",
-    "data": {
-      "group_payment_code": "GRP-M01-20261219-0001",
-      "transaction_status": "settlement",
-      "payment_status": "lunas",
-      "order_codes": ["ORD-20261219-0001", "ORD-20261219-0002"]
-    }
-  }
-  ```
-
 #### `POST /api/v1/payments/midtrans/webhook` *(Publik — Khusus Server Midtrans)*
 
-Menerima HTTP notification dari server Midtrans saat status transaksi berubah (mendukung transaksi satuan maupun pembayaran grup `GRP-...`).
+Menerima HTTP notification dari server Midtrans saat status transaksi berubah.
 
 - **Keamanan & Idempotensi (Wajib):**
   1. Verifikasi `signature_key` dari body Midtrans:
@@ -643,19 +628,10 @@ Kasir menandai pesanan `bayar di kasir` sebagai **Lunas** dan langsung mengirimn
 
 #### `POST /api/v1/payments/cashier/table/:code/confirm` *(JWT: `kasir`, `admin`)*
 
-Melunaskan seluruh pesanan **grup** (`pay_separately = false`) yang masih berstatus `menunggu_pembayaran` pada satu meja sekaligus. Pesanan dengan `pay_separately = true` tidak ikut dilunaskan kecuali dikirim `{ "include_separate": true }`.
+Melunaskan seluruh pesanan aktif berstatus `menunggu_pembayaran` pada satu meja sekaligus (pembayaran gabungan di kasir).
 
-- **Request Body (Opsional):**
-  ```json
-  {
-    "cash_received": 150000,
-    "include_separate": false
-  }
-  ```
-  - Jika `cash_received` diisi, wajib `>= total_combined_amount`.
-  - Jika `include_separate = true`, seluruh pesanan menunggu pembayaran pada meja ikut dilunaskan.
-- **Response `200 OK`:** Objek ringkasan berisi `table`, `orders` (daftar `order_code` yang dilunasi), `order_codes` (alias kompatibilitas), `confirmed_count`, `total_amount`, `cash_received`, `cash_change`, dan `paid_at`.
-- **Error:** `404` (meja tidak ditemukan), `409` (`"Tidak ada tagihan grup di meja ini."`), `422` (`cash_received < total_amount`).
+- **Request Body (Opsional):** `{ "cash_received": 150000 }` (jika diisi, wajib `>= total_combined_amount`).
+- **Response `200 OK`:** Daftar `order_code` yang dilunaskan, `total_amount`, `cash_received`, dan `cash_change`.
 
 ---
 
@@ -830,14 +806,15 @@ Pola distribusi jam ramai (00–23 WIB) dan hari ramai (Senin–Minggu) untuk gr
 > - Frontend **tidak** memanggil layanan FastAPI secara langsung; seluruh request melewati Express (`AI_SERVICE_URL`, timeout `AI_TIMEOUT_MS=5000`).
 > - Backend wajib memvalidasi item rekomendasi AI terhadap tabel `menus` (`is_available = true`) dan menghitung ulang harga/estimasi total berdasarkan harga DB.
 > - **Graceful Degradation (Bukan Silent Failure):** Jika FastAPI lambat, offline, atau kuota habis, backend tetap mengembalikan `200 OK` agar halaman pemesanan pelanggan tidak *crash*, **disertai pesan `reply` yang jujur** bahwa Asisten AI sedang sibuk, flag `is_fallback: true`, `fallback_reason`, serta paket rekomendasi cadangan dari menu terlaris DB.
-> - **Kontrak Internal Express ↔ FastAPI (Standar yang diterapkan `src/config/ai-client.js`):**
->   - `POST ${AI_SERVICE_URL}/assistant` (opsional header `X-API-Key` bila `AI_SERVICE_API_KEY` diisi):
->     - Express mengirim `{ prompt, people, budget, preferences, excluded, available_menus }` (daftar menu `is_available = true` langsung dari DB agar AI tidak merekomendasikan menu habis).
->     - FastAPI mengembalikan `{ reply, recommended_items: [{ menu_id, menu_code?, menu_name?, quantity, reason }], is_off_topic, is_fallback?, fallback_reason? }` (boleh langsung maupun terbungkus `{ data: ... }`).
->   - `GET ${AI_SERVICE_URL}/predictions/top-menus?horizon=1m|3m&limit=10`:
->     - FastAPI mengembalikan `{ horizon, predictions: [{ menu_id, menu_code?, menu_name?, predicted_qty, confidence }] }`.
->   - `GET ${AI_SERVICE_URL}/predictions/busy-hours?horizon=1m|3m`:
->     - FastAPI mengembalikan `{ horizon, predictions_hourly: [{ hour, predicted_orders, crowd_level }], predictions_daily: [{ day_of_week, day_name, predicted_orders, crowd_level }] }`.
+> - **Kontrak Internal Express ↔ FastAPI (Selaras dengan OpenAPI `bungadi-ai-service`):**
+>   - Seluruh request menyertakan header `X-API-Key` dari `AI_SERVICE_API_KEY`.
+>   - `POST ${AI_SERVICE_URL}/internal/ai/assistant`:
+>     - Express mengirim `{ menus, prompt, people, budget, table_id, preferences, excluded }` (daftar menu `is_available = true` langsung dari DB dengan schema `id`, `name`, `category`, `price`, `is_available`, `portions`, `sold_count`, `is_addon`, `spicy_level`, `description`, `portion_weight`, `tags`).
+>     - FastAPI mengembalikan `{ reply, recommended_items, estimated_total?, is_off_topic, is_fallback?, fallback_reason? }`.
+>   - `POST ${AI_SERVICE_URL}/internal/ai/predictions/top-menus?horizon=1m|3m&limit=10`:
+>     - Express mengirim body `{ menus }` (katalog menu DB); FastAPI mengembalikan `{ horizon, note?, is_fallback?, predictions: [{ menu_id, menu_name, category, predicted_qty, confidence }] }`.
+>   - `GET ${AI_SERVICE_URL}/internal/ai/predictions/busy-hours?horizon=1m|3m`:
+>     - FastAPI mengembalikan `{ horizon, note?, is_fallback?, predictions_hourly: [{ hour, label?, predicted_orders, crowd_level }], predictions_daily: [{ day_of_week, day_name, predicted_orders, crowd_level }] }`.
 
 #### `POST /api/v1/ai/assistant` *(Publik — dengan rate limit ringan)*
 
@@ -1009,10 +986,11 @@ Socket.io berjalan pada server HTTP yang sama dengan REST API. Untuk menjaga pri
    - Role `dapur` atau `admin` → otomatis join room **`kitchen`**.
 
 2. **Room Pelanggan (Publik — Tanpa JWT):**
-   Setelah membuka halaman meja atau detail pesanan, Frontend mengirim event join:
+   Setelah membuka halaman meja, detail pesanan, atau link group order, Frontend mengirim event join:
    - **Client → Server:** `join:table` dengan payload `{ "table_code": "M01" }` → masuk room **`table:M01`**.
    - **Client → Server:** `join:order` dengan payload `{ "order_code": "ORD-20261217-0002" }` → masuk room **`order:ORD-20261217-0002`**.
-   - *(Opsional keluar room: `leave:table` / `leave:order` dengan payload yang sama.)*
+   - **Client → Server:** `join:group` dengan payload `{ "group_code": "GRP-7K9M2P" }` → masuk room **`group:GRP-7K9M2P`**.
+   - *(Opsional keluar room: `leave:table` / `leave:order` / `leave:group` dengan payload yang sama.)*
 
 ---
 
@@ -1038,7 +1016,6 @@ Dipancarkan saat pesanan baru berhasil dibuat melalui `POST /api/v1/orders`.
     "payment_method": "kasir",
     "payment_status": "belum_bayar",
     "order_status": "menunggu_pembayaran",
-    "pay_separately": false,
     "total_amount": 26000,
     "items": [
       { "menu_name": "Indomie", "variant_name": "Goreng", "quantity": 2, "subtotal": 26000 }
@@ -1128,20 +1105,26 @@ Dipancarkan global (`io.emit`) saat admin mengubah status ketersediaan menu (`is
   }
   ```
 
-#### 6. `order:split_updated`
+#### 6. `group_order:updated`
 
-Dipancarkan saat pelanggan mengubah pilihan `pay_separately` melalui `PATCH /api/v1/orders/:order_code/split`.
+Dipancarkan ke seluruh anggota di room `group:<group_code>` setiap kali ada anggota bergabung, menambah/mengubah/menghapus item, mengubah status `is_ready`, dikeluarkan host, atau sesi dibatalkan.
 
-- **Target Room:** `table:<table_code>`, `order:<order_code>`, dan `cashier`
-- **Payload:**
-  ```json
-  {
-    "id": "770e8400-e29b-41d4-a716-446655440011",
-    "order_code": "ORD-20261217-0002",
-    "table": { "id": "550e8400-...", "code": "M01", "name": "Meja 1" },
-    "pay_separately": true
-  }
-  ```
+- **Target Room:** `group:<group_code>`
+- **Payload:** Objek `group_order` terbaru lengkap (termasuk `can_checkout`, `all_members_ready`, dan `members[].items`).
+
+#### 7. `group_order:member_removed`
+
+Dipancarkan ketika host mengeluarkan seorang anggota melalui `DELETE /api/v1/group-orders/:group_code/members/:member_id`.
+
+- **Target Room:** `group:<group_code>`
+- **Payload:** `{ "group_code": "GRP-7K9M2P", "removed_member_id": "..." }`
+
+#### 8. `group_order:checked_out`
+
+Dipancarkan ketika host menyelesaikan pemilihan grup dan menekan lanjut ke pembayaran (`POST /api/v1/group-orders/:group_code/checkout`), agar seluruh anggota di halaman grup berpindah ke status pelacakan/pembayaran order resmi.
+
+- **Target Room:** `group:<group_code>`
+- **Payload:** `{ "group_code": "GRP-7K9M2P", "status": "checked_out", "order": { ... }, "group_order": { ... } }`
 
 ### 5.3 Rencana Cadangan Koneksi Putus
 
@@ -1157,4 +1140,4 @@ Jika koneksi Socket.io terputus sementara di HP pelanggan atau dashboard staf, F
   - Tab menu utama `makanan` / `minuman` / `snack` dengan sub-filter 6 kategori resmi DB; tombol aksi status mengikuti aturan `payment_status === 'lunas'`.
   - Terapkan koneksi `Socket.io` (JWT handshake untuk `kasir`/`dapur`/`admin`, `join:table` / `join:order` untuk pelanggan) + fallback polling.
 - **AI Engine (Destra & Waldi):**
-  - Implementasikan endpoint FastAPI sesuai kontrak internal di bagian 4.2 (`POST /assistant`, `GET /predictions/top-menus`, `GET /predictions/busy-hours`) dan kirim URL deploy/Swagger-nya agar tinggal diisi pada `AI_SERVICE_URL`.
+  - Endpoint internal `/internal/ai/*` sudah selaras dengan FastAPI (`bungadi-ai-service`); pastikan model Gemini pada `/health` aktif (tidak `api_error_404` dari model usang) dan rantai sertifikat SSL server mengirimkan `fullchain`.

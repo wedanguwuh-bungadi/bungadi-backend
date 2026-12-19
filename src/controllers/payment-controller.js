@@ -2,17 +2,18 @@ const paymentService = require('../services/payment-service');
 const { emitOrderPaid, emitPaymentStatusUpdated } = require('../socket/order-events');
 const { sendSuccess } = require('../utils/response');
 
-function emitMidtransOrderEvents(io, eventType, realtimeOrders = []) {
-    if (!io || !eventType || !Array.isArray(realtimeOrders) || realtimeOrders.length === 0) {
+function emitMidtransOrderEvent(io, eventType, realtimeOrder) {
+    if (!realtimeOrder || !eventType) {
         return;
     }
 
-    for (const order of realtimeOrders) {
-        if (eventType === 'order:paid') {
-            emitOrderPaid(io, order);
-        } else if (eventType === 'payment:status_updated') {
-            emitPaymentStatusUpdated(io, order);
-        }
+    if (eventType === 'order:paid') {
+        emitOrderPaid(io, realtimeOrder);
+        return;
+    }
+
+    if (eventType === 'payment:status_updated') {
+        emitPaymentStatusUpdated(io, realtimeOrder);
     }
 }
 
@@ -81,33 +82,12 @@ async function createMidtransPayment(req, res, next) {
     }
 }
 
-async function createGroupMidtransPayment(req, res, next) {
-    try {
-        const { code } = req.validated?.params || req.params;
-        const { responseData, updatedContextEvents } =
-            await paymentService.createGroupMidtransPayment(code);
-
-        const io = req.app.get('io');
-        for (const item of updatedContextEvents) {
-            emitPaymentStatusUpdated(io, item.order, { notifyCashier: item.notifyCashier });
-        }
-
-        return sendSuccess(res, {
-            statusCode: 201,
-            message: 'Transaksi Midtrans grup berhasil dibuat.',
-            data: responseData,
-        });
-    } catch (err) {
-        return next(err);
-    }
-}
-
 async function handleMidtransWebhook(req, res, next) {
     try {
-        const { responseData, realtimeOrders, eventType } =
+        const { responseData, realtimeOrder, eventType } =
             await paymentService.handleMidtransWebhook(req.body);
 
-        emitMidtransOrderEvents(req.app.get('io'), eventType, realtimeOrders);
+        emitMidtransOrderEvent(req.app.get('io'), eventType, realtimeOrder);
 
         return sendSuccess(res, {
             message: 'Notifikasi webhook Midtrans berhasil diproses.',
@@ -121,30 +101,13 @@ async function handleMidtransWebhook(req, res, next) {
 async function checkMidtransPaymentStatus(req, res, next) {
     try {
         const { order_code: orderCode } = req.validated?.params || req.params;
-        const { responseData, realtimeOrders, eventType } =
+        const { responseData, realtimeOrder, eventType } =
             await paymentService.checkMidtransPaymentStatus(orderCode);
 
-        emitMidtransOrderEvents(req.app.get('io'), eventType, realtimeOrders);
+        emitMidtransOrderEvent(req.app.get('io'), eventType, realtimeOrder);
 
         return sendSuccess(res, {
             message: 'Status pembayaran berhasil disinkronkan.',
-            data: responseData,
-        });
-    } catch (err) {
-        return next(err);
-    }
-}
-
-async function checkGroupMidtransPaymentStatus(req, res, next) {
-    try {
-        const { group_payment_code: groupPaymentCode } = req.validated?.params || req.params;
-        const { responseData, realtimeOrders, eventType } =
-            await paymentService.checkGroupMidtransPaymentStatus(groupPaymentCode);
-
-        emitMidtransOrderEvents(req.app.get('io'), eventType, realtimeOrders);
-
-        return sendSuccess(res, {
-            message: 'Status pembayaran grup berhasil disinkronkan.',
             data: responseData,
         });
     } catch (err) {
@@ -156,8 +119,6 @@ module.exports = {
     confirmCashierOrder,
     confirmCashierTable,
     createMidtransPayment,
-    createGroupMidtransPayment,
     handleMidtransWebhook,
     checkMidtransPaymentStatus,
-    checkGroupMidtransPaymentStatus,
 };

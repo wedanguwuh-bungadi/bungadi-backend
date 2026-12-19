@@ -8,6 +8,7 @@ const { formatUser } = require('../services/user-service');
 
 const TABLE_CODE_PATTERN = /^[A-Z0-9_-]{1,20}$/;
 const ORDER_CODE_PATTERN = /^[A-Z0-9_-]{1,40}$/;
+const GROUP_CODE_PATTERN = /^[A-Z0-9_-]{4,30}$/;
 
 function extractSocketToken(handshake) {
     const authToken = handshake?.auth?.token;
@@ -33,9 +34,33 @@ function sendAck(ack, payload) {
     }
 }
 
+function registerRoomHandlers(socket, { eventBase, payloadKey, pattern, roomPrefix, errorMessage }) {
+    socket.on(`join:${eventBase}`, (payload, ack) => {
+        const code = normalizeRoomCode(payload?.[payloadKey], pattern);
+        if (!code) {
+            return sendAck(ack, { ok: false, message: errorMessage });
+        }
+
+        const room = `${roomPrefix}:${code}`;
+        socket.join(room);
+        return sendAck(ack, { ok: true, room });
+    });
+
+    socket.on(`leave:${eventBase}`, (payload, ack) => {
+        const code = normalizeRoomCode(payload?.[payloadKey], pattern);
+        if (!code) {
+            return sendAck(ack, { ok: false, message: errorMessage });
+        }
+
+        const room = `${roomPrefix}:${code}`;
+        socket.leave(room);
+        return sendAck(ack, { ok: true, room });
+    });
+}
+
 /**
  * Menginisialisasi Socket.io pada HTTP server, melakukan autentikasi handshake staf opsional,
- * serta menangani room staf (cashier/kitchen) dan room pelanggan (table/order).
+ * serta menangani room staf (cashier/kitchen) dan room pelanggan (table/order/group).
  */
 function initSocket(httpServer, app) {
     const io = new Server(httpServer, {
@@ -90,48 +115,28 @@ function initSocket(httpServer, app) {
             }
         }
 
-        socket.on('join:table', (payload, ack) => {
-            const tableCode = normalizeRoomCode(payload?.table_code, TABLE_CODE_PATTERN);
-            if (!tableCode) {
-                return sendAck(ack, { ok: false, message: 'Kode meja tidak valid.' });
-            }
-
-            const room = `table:${tableCode}`;
-            socket.join(room);
-            return sendAck(ack, { ok: true, room });
+        registerRoomHandlers(socket, {
+            eventBase: 'table',
+            payloadKey: 'table_code',
+            pattern: TABLE_CODE_PATTERN,
+            roomPrefix: 'table',
+            errorMessage: 'Kode meja tidak valid.',
         });
 
-        socket.on('leave:table', (payload, ack) => {
-            const tableCode = normalizeRoomCode(payload?.table_code, TABLE_CODE_PATTERN);
-            if (!tableCode) {
-                return sendAck(ack, { ok: false, message: 'Kode meja tidak valid.' });
-            }
-
-            const room = `table:${tableCode}`;
-            socket.leave(room);
-            return sendAck(ack, { ok: true, room });
+        registerRoomHandlers(socket, {
+            eventBase: 'order',
+            payloadKey: 'order_code',
+            pattern: ORDER_CODE_PATTERN,
+            roomPrefix: 'order',
+            errorMessage: 'Kode pesanan tidak valid.',
         });
 
-        socket.on('join:order', (payload, ack) => {
-            const orderCode = normalizeRoomCode(payload?.order_code, ORDER_CODE_PATTERN);
-            if (!orderCode) {
-                return sendAck(ack, { ok: false, message: 'Kode pesanan tidak valid.' });
-            }
-
-            const room = `order:${orderCode}`;
-            socket.join(room);
-            return sendAck(ack, { ok: true, room });
-        });
-
-        socket.on('leave:order', (payload, ack) => {
-            const orderCode = normalizeRoomCode(payload?.order_code, ORDER_CODE_PATTERN);
-            if (!orderCode) {
-                return sendAck(ack, { ok: false, message: 'Kode pesanan tidak valid.' });
-            }
-
-            const room = `order:${orderCode}`;
-            socket.leave(room);
-            return sendAck(ack, { ok: true, room });
+        registerRoomHandlers(socket, {
+            eventBase: 'group',
+            payloadKey: 'group_code',
+            pattern: GROUP_CODE_PATTERN,
+            roomPrefix: 'group',
+            errorMessage: 'Kode group order tidak valid.',
         });
     });
 

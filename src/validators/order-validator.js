@@ -124,9 +124,6 @@ const createOrderSchema = Joi.object({
             'any.only': `payment_method harus salah satu dari: ${VALID_PUBLIC_PAYMENT_METHODS.join(', ')}.`,
             'any.required': 'payment_method wajib diisi.',
         }),
-    pay_separately: Joi.boolean().default(false).messages({
-        'boolean.base': 'pay_separately harus berupa boolean (true/false).',
-    }),
     items: Joi.array().min(1).items(orderItemSchema).required().messages({
         'array.base': 'items harus berupa array.',
         'array.min': 'Pesanan minimal harus memiliki 1 item menu.',
@@ -196,13 +193,6 @@ const updateOrderStatusSchema = Joi.object({
         }),
 });
 
-const updateOrderSplitSchema = Joi.object({
-    pay_separately: Joi.boolean().required().messages({
-        'boolean.base': 'pay_separately harus berupa boolean (true/false).',
-        'any.required': 'pay_separately wajib diisi.',
-    }),
-});
-
 module.exports = {
     createOrderSchema,
     orderCodeParamSchema,
@@ -210,5 +200,4 @@ module.exports = {
     updatePaymentMethodSchema,
     listOrdersQuerySchema,
     updateOrderStatusSchema,
-    updateOrderSplitSchema,
 };

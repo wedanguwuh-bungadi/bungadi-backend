@@ -4,7 +4,6 @@ const {
     emitOrderCreated,
     emitOrderStatusUpdated,
     emitPaymentStatusUpdated,
-    emitOrderSplitUpdated,
 } = require('../socket/order-events');
 const { sendSuccess } = require('../utils/response');
 
@@ -92,23 +91,6 @@ async function updatePaymentMethod(req, res, next) {
     }
 }
 
-async function updateOrderSplit(req, res, next) {
-    try {
-        const { order_code: orderCode } = req.validated?.params || req.params;
-        const { pay_separately: paySeparately } = req.validated?.body || req.body;
-        const order = await orderService.updateOrderSplit(orderCode, paySeparately);
-
-        emitOrderSplitUpdated(req.app.get('io'), order);
-
-        return sendSuccess(res, {
-            message: 'Pilihan pembayaran pesanan berhasil diperbarui.',
-            data: order,
-        });
-    } catch (err) {
-        return next(err);
-    }
-}
-
 async function updateOrderStatus(req, res, next) {
     try {
         const { id } = req.validated?.params || req.params;
@@ -132,6 +114,5 @@ module.exports = {
     getTableOrders,
     getOrders,
     updatePaymentMethod,
-    updateOrderSplit,
     updateOrderStatus,
 };

@@ -58,7 +58,6 @@ function emitOrderCreated(io, order) {
         payment_method: order.payment_method,
         payment_status: order.payment_status,
         order_status: order.order_status,
-        pay_separately: Boolean(order.pay_separately),
         total_amount: order.total_amount,
         items: formatRealtimeItems(order.items, { includeSubtotal: true }),
         created_at: order.created_at,
@@ -86,7 +85,6 @@ function emitOrderPaid(io, order) {
         payment_method: order.payment_method,
         payment_status: order.payment_status,
         order_status: order.order_status,
-        pay_separately: Boolean(order.pay_separately),
         total_amount: order.total_amount,
         items: formatRealtimeItems(order.items, { includeSubtotal: false }),
         paid_at: order.paid_at,
@@ -136,25 +134,10 @@ function emitPaymentStatusUpdated(io, order, { notifyCashier = false } = {}) {
     });
 }
 
-function emitOrderSplitUpdated(io, order) {
-    const rooms = [
-        buildTableRoom(order),
-        `order:${order.order_code}`,
-        'cashier',
-    ];
-
-    emitToRooms(io, rooms, 'order:split_updated', {
-        id: order.id,
-        order_code: order.order_code,
-        table: order.table,
-        pay_separately: Boolean(order.pay_separately),
-    });
-}
-
 module.exports = {
+    emitToRooms,
     emitOrderCreated,
     emitOrderPaid,
     emitOrderStatusUpdated,
     emitPaymentStatusUpdated,
-    emitOrderSplitUpdated,
 };

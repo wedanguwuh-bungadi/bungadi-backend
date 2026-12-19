@@ -85,7 +85,6 @@ function formatOrder(row, items = [], options = {}) {
         payment_method: row.payment_method,
         payment_status: row.payment_status,
         order_status: row.order_status,
-        pay_separately: Boolean(row.pay_separately),
         total_amount: Number(row.total_amount),
         items,
         status_history: Array.isArray(row.status_history) ? row.status_history : [],
@@ -264,135 +263,136 @@ async function insertOrderItemsBatch(client, orderId, preparedItems) {
 }
 
 /**
+ * Menjalankan pembuatan pesanan resmi (orders + order_items) dalam transaksi DB yang sedang berjalan.
+ */
+async function createOrderWithClient(client, payload) {
+    let table = null;
+    let tableId = null;
+
+    if (payload.order_type === ORDER_TYPES.MEJA) {
+        const tableRes = await client.query(
+            'SELECT id, code, name, is_active FROM tables WHERE id = $1 LIMIT 1',
+            [payload.table_id],
+        );
+
+        if (tableRes.rows.length === 0) {
+            throw new AppError('Meja tidak ditemukan.', 404);
+        }
+
+        const tableRow = tableRes.rows[0];
+        if (!tableRow.is_active) {
+            throw new AppError(
+                'Meja sedang tidak aktif dan tidak dapat menerima pesanan.',
+                400,
+            );
+        }
+
+        tableId = tableRow.id;
+        table = {
+            id: tableRow.id,
+            code: tableRow.code,
+            name: tableRow.name,
+        };
+    }
+
+    const uniqueMenuIds = [...new Set(payload.items.map((item) => item.menu_id))];
+    const menuRes = await client.query(
+        'SELECT id, name, price, variants, is_available FROM menus WHERE id = ANY($1::uuid[])',
+        [uniqueMenuIds],
+    );
+
+    const menuMap = new Map(menuRes.rows.map((row) => [row.id, row]));
+    const preparedItems = [];
+    let totalAmount = 0;
+
+    for (const item of payload.items) {
+        const menu = menuMap.get(item.menu_id);
+        if (!menu) {
+            throw new AppError('Salah satu menu yang dipilih tidak ditemukan.', 404);
+        }
+        if (!menu.is_available) {
+            throw new AppError(`Menu "${menu.name}" sedang habis dan tidak tersedia.`, 422);
+        }
+
+        const resolvedVariant = resolveOrderItemVariant(menu, item.variant_name);
+        const unitPrice = Number(menu.price);
+        const subtotal = unitPrice * item.quantity;
+        totalAmount += subtotal;
+
+        preparedItems.push({
+            menu_id: menu.id,
+            menu_name: menu.name,
+            variant_name: resolvedVariant,
+            unit_price: unitPrice,
+            quantity: item.quantity,
+            subtotal,
+            note: typeof item.note === 'string' ? item.note.trim() : '',
+        });
+    }
+
+    // Ambil timestamp setelah advisory lock diperoleh agar created_at selalu berurutan sesuai order_code
+    const orderCode = await generateNextOrderCode(client, new Date());
+    const nowIso = new Date().toISOString();
+    const initialHistory = [{ status: ORDER_STATUSES.MENUNGGU_PEMBAYARAN, at: nowIso }];
+    const customerName =
+        typeof payload.customer_name === 'string' ? payload.customer_name.trim() : '';
+    const orderNote = typeof payload.note === 'string' ? payload.note.trim() : '';
+    const packagingType =
+        payload.order_type === ORDER_TYPES.BUNGKUS &&
+        typeof payload.packaging_type === 'string' &&
+        payload.packaging_type.trim()
+            ? payload.packaging_type.trim()
+            : null;
+
+    const orderRes = await client.query(
+        `INSERT INTO orders (
+            order_code,
+            table_id,
+            order_type,
+            customer_name,
+            guest_count,
+            note,
+            packaging_type,
+            payment_method,
+            payment_status,
+            order_status,
+            total_amount,
+            status_history,
+            data_source,
+            created_at,
+            updated_at
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, 'live', $13, $13)
+         RETURNING *`,
+        [
+            orderCode,
+            tableId,
+            payload.order_type,
+            customerName,
+            payload.guest_count,
+            orderNote,
+            packagingType,
+            payload.payment_method,
+            PAYMENT_STATUSES.BELUM_BAYAR,
+            ORDER_STATUSES.MENUNGGU_PEMBAYARAN,
+            totalAmount,
+            JSON.stringify(initialHistory),
+            nowIso,
+        ],
+    );
+
+    const orderRow = orderRes.rows[0];
+    const insertedItems = await insertOrderItemsBatch(client, orderRow.id, preparedItems);
+
+    return formatOrder(orderRow, insertedItems, { table });
+}
+
+/**
  * Membuat pesanan baru dengan validasi meja, ketersediaan menu, varian,
  * dan kalkulasi subtotal/total_amount sepenuhnya di server.
  */
 async function createOrder(payload) {
-    return withTransaction(async (client) => {
-        let table = null;
-        let tableId = null;
-
-        if (payload.order_type === ORDER_TYPES.MEJA) {
-            const tableRes = await client.query(
-                'SELECT id, code, name, is_active FROM tables WHERE id = $1 LIMIT 1',
-                [payload.table_id],
-            );
-
-            if (tableRes.rows.length === 0) {
-                throw new AppError('Meja tidak ditemukan.', 404);
-            }
-
-            const tableRow = tableRes.rows[0];
-            if (!tableRow.is_active) {
-                throw new AppError(
-                    'Meja sedang tidak aktif dan tidak dapat menerima pesanan.',
-                    400,
-                );
-            }
-
-            tableId = tableRow.id;
-            table = {
-                id: tableRow.id,
-                code: tableRow.code,
-                name: tableRow.name,
-            };
-        }
-
-        const uniqueMenuIds = [...new Set(payload.items.map((item) => item.menu_id))];
-        const menuRes = await client.query(
-            'SELECT id, name, price, variants, is_available FROM menus WHERE id = ANY($1::uuid[])',
-            [uniqueMenuIds],
-        );
-
-        const menuMap = new Map(menuRes.rows.map((row) => [row.id, row]));
-        const preparedItems = [];
-        let totalAmount = 0;
-
-        for (const item of payload.items) {
-            const menu = menuMap.get(item.menu_id);
-            if (!menu) {
-                throw new AppError('Salah satu menu yang dipilih tidak ditemukan.', 404);
-            }
-            if (!menu.is_available) {
-                throw new AppError(`Menu "${menu.name}" sedang habis dan tidak tersedia.`, 422);
-            }
-
-            const resolvedVariant = resolveOrderItemVariant(menu, item.variant_name);
-            const unitPrice = Number(menu.price);
-            const subtotal = unitPrice * item.quantity;
-            totalAmount += subtotal;
-
-            preparedItems.push({
-                menu_id: menu.id,
-                menu_name: menu.name,
-                variant_name: resolvedVariant,
-                unit_price: unitPrice,
-                quantity: item.quantity,
-                subtotal,
-                note: typeof item.note === 'string' ? item.note.trim() : '',
-            });
-        }
-
-        // Ambil timestamp setelah advisory lock diperoleh agar created_at selalu berurutan sesuai order_code
-        const orderCode = await generateNextOrderCode(client, new Date());
-        const nowIso = new Date().toISOString();
-        const initialHistory = [{ status: ORDER_STATUSES.MENUNGGU_PEMBAYARAN, at: nowIso }];
-        const customerName =
-            typeof payload.customer_name === 'string' ? payload.customer_name.trim() : '';
-        const orderNote = typeof payload.note === 'string' ? payload.note.trim() : '';
-        const packagingType =
-            payload.order_type === ORDER_TYPES.BUNGKUS &&
-            typeof payload.packaging_type === 'string' &&
-            payload.packaging_type.trim()
-                ? payload.packaging_type.trim()
-                : null;
-        const paySeparately =
-            payload.order_type === ORDER_TYPES.MEJA ? Boolean(payload.pay_separately) : false;
-
-        const orderRes = await client.query(
-            `INSERT INTO orders (
-                order_code,
-                table_id,
-                order_type,
-                customer_name,
-                guest_count,
-                note,
-                packaging_type,
-                payment_method,
-                payment_status,
-                order_status,
-                total_amount,
-                status_history,
-                data_source,
-                created_at,
-                updated_at,
-                pay_separately
-             )
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, 'live', $13, $13, $14)
-             RETURNING *`,
-            [
-                orderCode,
-                tableId,
-                payload.order_type,
-                customerName,
-                payload.guest_count,
-                orderNote,
-                packagingType,
-                payload.payment_method,
-                PAYMENT_STATUSES.BELUM_BAYAR,
-                ORDER_STATUSES.MENUNGGU_PEMBAYARAN,
-                totalAmount,
-                JSON.stringify(initialHistory),
-                nowIso,
-                paySeparately,
-            ],
-        );
-
-        const orderRow = orderRes.rows[0];
-        const insertedItems = await insertOrderItemsBatch(client, orderRow.id, preparedItems);
-
-        return formatOrder(orderRow, insertedItems, { table });
-    });
+    return withTransaction((client) => createOrderWithClient(client, payload));
 }
 
 async function loadLatestPaymentSummary(dbClient, orderId) {
@@ -400,7 +400,6 @@ async function loadLatestPaymentSummary(dbClient, orderId) {
         `SELECT id, method, status, amount, midtrans_order_id, snap_token, redirect_url, qris_url, paid_at, created_at
          FROM payments
          WHERE order_id = $1
-            OR (group_order_ids IS NOT NULL AND $1 = ANY(group_order_ids))
          ORDER BY created_at DESC, id DESC
          LIMIT 1`,
         [orderId],
@@ -612,61 +611,6 @@ async function updateOrderPaymentMethod(orderCodeOrId, nextMethod) {
 }
 
 /**
- * Mengubah pilihan bayar grup vs bayar sendiri (pay_separately) pada pesanan meja yang belum dibayar.
- */
-async function updateOrderSplit(orderCodeOrId, paySeparately) {
-    return withTransaction(async (client) => {
-        const lookup = buildOrderLookupCondition(orderCodeOrId, 1);
-        const existingRes = await client.query(
-            `SELECT *
-             FROM orders
-             WHERE ${lookup.clause}
-             LIMIT 1
-             FOR UPDATE`,
-            [lookup.param],
-        );
-
-        if (existingRes.rows.length === 0) {
-            throw new AppError('Pesanan tidak ditemukan.', 404);
-        }
-
-        const existing = existingRes.rows[0];
-        if (existing.order_type !== ORDER_TYPES.MEJA) {
-            throw new AppError(
-                'Pilihan bayar terpisah hanya berlaku untuk pesanan di meja.',
-                409,
-            );
-        }
-
-        if (
-            existing.payment_status === PAYMENT_STATUSES.LUNAS ||
-            existing.order_status !== ORDER_STATUSES.MENUNGGU_PEMBAYARAN
-        ) {
-            const reason =
-                existing.payment_status === PAYMENT_STATUSES.LUNAS
-                    ? 'Pesanan sudah dibayar, pilihan bayar tidak bisa diubah.'
-                    : 'Pesanan tidak lagi menunggu pembayaran, pilihan bayar tidak bisa diubah.';
-            throw new AppError(reason, 409);
-        }
-
-        const updatedRes = await client.query(
-            `UPDATE orders
-             SET pay_separately = $1
-             WHERE id = $2
-             RETURNING *`,
-            [Boolean(paySeparately), existing.id],
-        );
-
-        const updatedRow = updatedRes.rows[0];
-        const table = await fetchTableSummary(client, updatedRow.table_id);
-        const itemsMap = await loadOrderItemsByOrderIds(client, [updatedRow.id]);
-        const payment = await loadLatestPaymentSummary(client, updatedRow.id);
-
-        return formatOrder(updatedRow, itemsMap.get(updatedRow.id) || [], { table, payment });
-    });
-}
-
-/**
  * Memperbarui order_status sesuai matriks transisi dan izin role staf.
  */
 async function updateOrderStatus(orderId, nextStatus, actorUser) {
@@ -751,11 +695,12 @@ module.exports = {
     buildOrderLookupCondition,
     fetchTableSummary,
     loadOrderItemsByOrderIds,
+    resolveOrderItemVariant,
+    createOrderWithClient,
     createOrder,
     getOrderByCodeOrId,
     listTableOrders,
     listStaffOrders,
     updateOrderPaymentMethod,
-    updateOrderSplit,
     updateOrderStatus,
 };

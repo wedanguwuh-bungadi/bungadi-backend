@@ -83,7 +83,6 @@ CREATE TABLE IF NOT EXISTS orders (
   cash_received  INTEGER CHECK (cash_received >= 0),
   cash_change    INTEGER CHECK (cash_change >= 0),
   cashier_id     UUID REFERENCES users(id) ON DELETE SET NULL,
-  pay_separately BOOLEAN NOT NULL DEFAULT false,
   status_history JSONB NOT NULL DEFAULT '[]'::jsonb,
   data_source    VARCHAR(20) NOT NULL DEFAULT 'live' CHECK (data_source IN ('live', 'sintetis')),
   season         VARCHAR(20) CHECK (season IN ('Hujan', 'Kemarau')),
@@ -91,10 +90,6 @@ CREATE TABLE IF NOT EXISTS orders (
   created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-
--- Migrasi kolom tambahan yang idempoten untuk database yang sudah terisi data
-ALTER TABLE orders ADD COLUMN IF NOT EXISTS pay_separately BOOLEAN NOT NULL DEFAULT false;
-ALTER TABLE payments ADD COLUMN IF NOT EXISTS group_order_ids UUID[];
 
 -- 5. Rincian item pesanan (menyimpan snapshot nama & harga satuan saat pesan)
 CREATE TABLE IF NOT EXISTS order_items (
@@ -114,7 +109,6 @@ CREATE TABLE IF NOT EXISTS order_items (
 CREATE TABLE IF NOT EXISTS payments (
   id                      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   order_id                UUID NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
-  group_order_ids         UUID[],
   method                  VARCHAR(20) NOT NULL CHECK (
     method IN ('midtrans', 'qris', 'kasir', 'tunai')
   ),
@@ -152,6 +146,50 @@ CREATE TABLE IF NOT EXISTS assistant_history (
   created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- 8. Sesi Group Order berbasis link undangan (draft sebelum checkout host menjadi 1 order resmi)
+CREATE TABLE IF NOT EXISTS group_orders (
+  id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  group_code     VARCHAR(30) NOT NULL UNIQUE,
+  table_id       UUID NOT NULL REFERENCES tables(id) ON DELETE CASCADE,
+  host_member_id UUID,
+  status         VARCHAR(20) NOT NULL DEFAULT 'open' CHECK (
+    status IN ('open', 'checked_out', 'cancelled', 'expired')
+  ),
+  order_id       UUID REFERENCES orders(id) ON DELETE SET NULL,
+  expires_at     TIMESTAMPTZ NOT NULL,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 9. Anggota yang bergabung dalam sebuah sesi Group Order
+CREATE TABLE IF NOT EXISTS group_order_members (
+  id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  group_order_id UUID NOT NULL REFERENCES group_orders(id) ON DELETE CASCADE,
+  name           VARCHAR(100) NOT NULL,
+  member_token   VARCHAR(64) NOT NULL UNIQUE,
+  is_host        BOOLEAN NOT NULL DEFAULT false,
+  is_ready       BOOLEAN NOT NULL DEFAULT false,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 10. Item menu pilihan tiap anggota dalam sesi Group Order (belum masuk dapur sebelum checkout)
+CREATE TABLE IF NOT EXISTS group_order_items (
+  id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  group_order_id UUID NOT NULL REFERENCES group_orders(id) ON DELETE CASCADE,
+  member_id      UUID NOT NULL REFERENCES group_order_members(id) ON DELETE CASCADE,
+  menu_id        UUID NOT NULL REFERENCES menus(id) ON DELETE CASCADE,
+  variant_name   VARCHAR(60),
+  quantity       INTEGER NOT NULL CHECK (quantity > 0),
+  note           TEXT NOT NULL DEFAULT '',
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Pembersihan kolom eksperimen sebelumnya agar skema database konsisten
+ALTER TABLE orders DROP COLUMN IF EXISTS pay_separately;
+ALTER TABLE payments DROP COLUMN IF EXISTS group_order_ids;
+
 -- Trigger updated_at untuk tabel yang datanya sering berubah
 DROP TRIGGER IF EXISTS trg_users_updated_at ON users;
 CREATE TRIGGER trg_users_updated_at
@@ -173,7 +211,19 @@ DROP TRIGGER IF EXISTS trg_payments_updated_at ON payments;
 CREATE TRIGGER trg_payments_updated_at
   BEFORE UPDATE ON payments FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
--- Index untuk query antrean dapur, filter periode analytics, & relasi item
+DROP TRIGGER IF EXISTS trg_group_orders_updated_at ON group_orders;
+CREATE TRIGGER trg_group_orders_updated_at
+  BEFORE UPDATE ON group_orders FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+DROP TRIGGER IF EXISTS trg_group_order_members_updated_at ON group_order_members;
+CREATE TRIGGER trg_group_order_members_updated_at
+  BEFORE UPDATE ON group_order_members FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+DROP TRIGGER IF EXISTS trg_group_order_items_updated_at ON group_order_items;
+CREATE TRIGGER trg_group_order_items_updated_at
+  BEFORE UPDATE ON group_order_items FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- Index untuk query antrean dapur, filter periode analytics, relasi item, & group order
 CREATE INDEX IF NOT EXISTS idx_menus_category_available ON menus (category, is_available);
 CREATE INDEX IF NOT EXISTS idx_orders_status_created ON orders (order_status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_orders_source_created ON orders (data_source, created_at DESC);
@@ -182,3 +232,6 @@ CREATE INDEX IF NOT EXISTS idx_order_items_order_id ON order_items (order_id);
 CREATE INDEX IF NOT EXISTS idx_order_items_menu_id ON order_items (menu_id);
 CREATE INDEX IF NOT EXISTS idx_payments_order_id ON payments (order_id);
 CREATE INDEX IF NOT EXISTS idx_assistant_history_created ON assistant_history (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_group_orders_table_status ON group_orders (table_id, status);
+CREATE INDEX IF NOT EXISTS idx_group_order_members_group ON group_order_members (group_order_id);
+CREATE INDEX IF NOT EXISTS idx_group_order_items_group_member ON group_order_items (group_order_id, member_id);

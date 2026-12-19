@@ -1,0 +1,22 @@
+const GROUP_ORDER_STATUSES = Object.freeze({
+    OPEN: 'open',
+    CHECKED_OUT: 'checked_out',
+    CANCELLED: 'cancelled',
+    EXPIRED: 'expired',
+});
+
+const VALID_GROUP_ORDER_STATUSES = Object.freeze(Object.values(GROUP_ORDER_STATUSES));
+
+const GROUP_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const GROUP_CODE_LENGTH = 6;
+const GROUP_ORDER_EXPIRY_HOURS = 3;
+const GROUP_MEMBER_TOKEN_HEADER = 'x-group-member-token';
+
+module.exports = {
+    GROUP_ORDER_STATUSES,
+    VALID_GROUP_ORDER_STATUSES,
+    GROUP_CODE_ALPHABET,
+    GROUP_CODE_LENGTH,
+    GROUP_ORDER_EXPIRY_HOURS,
+    GROUP_MEMBER_TOKEN_HEADER,
+};

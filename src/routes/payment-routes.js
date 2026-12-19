@@ -6,7 +6,6 @@ const { tableCodeParamSchema } = require('../validators/table-validator');
 const { orderCodeParamSchema } = require('../validators/order-validator');
 const {
     createMidtransPaymentSchema,
-    groupPaymentCodeParamSchema,
     cashierOrderConfirmSchema,
     cashierTableConfirmSchema,
 } = require('../validators/payment-validator');
@@ -19,16 +18,6 @@ router.post(
     '/midtrans',
     validate(createMidtransPaymentSchema, 'body'),
     paymentController.createMidtransPayment,
-);
-router.post(
-    '/midtrans/table/:code',
-    validate(tableCodeParamSchema, 'params'),
-    paymentController.createGroupMidtransPayment,
-);
-router.get(
-    '/midtrans/table-payments/:group_payment_code/status',
-    validate(groupPaymentCodeParamSchema, 'params'),
-    paymentController.checkGroupMidtransPaymentStatus,
 );
 router.post('/midtrans/webhook', paymentController.handleMidtransWebhook);
 router.get(
