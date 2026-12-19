@@ -410,7 +410,7 @@ test('Milestone [AI-Proxy] gateway HTTP client, validasi RBAC/Joi, proxy FastAPI
                 res.end(JSON.stringify({ detail: 'Gemini quota exceeded' }));
                 return;
             }
-            if (req.url === '/assistant' && req.method === 'POST') {
+            if (req.url === '/internal/ai/assistant' && req.method === 'POST') {
                 res.writeHead(200, { 'Content-Type': 'application/json' });
                 res.end(
                     JSON.stringify({
@@ -419,6 +419,18 @@ test('Milestone [AI-Proxy] gateway HTTP client, validasi RBAC/Joi, proxy FastAPI
                             { menu_code: 'MNU024', quantity: 2, reason: 'Hangat' },
                         ],
                         is_off_topic: false,
+                    }),
+                );
+                return;
+            }
+            if (req.url?.startsWith('/internal/ai/predictions/top-menus') && req.method === 'POST') {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(
+                    JSON.stringify({
+                        horizon: '1m',
+                        predictions: [
+                            { menu_id: '660e8400-e29b-41d4-a716-446655440001', predicted_qty: 37.33, confidence: null },
+                        ],
                     }),
                 );
                 return;
@@ -445,6 +457,14 @@ test('Milestone [AI-Proxy] gateway HTTP client, validasi RBAC/Joi, proxy FastAPI
         assert.equal(capturedApiKey, 'rahasia-internal-ae');
         assert.equal(okRes.reply, 'Paket hangat dari FastAPI.');
         assert.equal(okRes.recommended_items.length, 1);
+
+        const topPredRes = await originalGateway.getTopMenusPrediction({
+            horizon: '1m',
+            limit: 5,
+            menus: [],
+        });
+        assert.equal(topPredRes.predictions.length, 1);
+        assert.equal(topPredRes.predictions[0].predicted_qty, 37.33);
 
         mode = 'timeout';
         await assert.rejects(
@@ -533,7 +553,7 @@ test('Milestone [AI-Proxy] gateway HTTP client, validasi RBAC/Joi, proxy FastAPI
         let receivedMenusPayload = [];
 
         aiGateway.requestAssistant = async (payload) => {
-            receivedMenusPayload = payload.available_menus;
+            receivedMenusPayload = payload.menus;
             return {
                 reply: 'Berikut paket makan siang tidak pedas untuk 4 orang.',
                 recommended_items: [
@@ -584,7 +604,7 @@ test('Milestone [AI-Proxy] gateway HTTP client, validasi RBAC/Joi, proxy FastAPI
         // Hanya menu is_available = true yang dikirim ke FastAPI (4 dari 5 sample menu)
         assert.equal(receivedMenusPayload.length, 4);
         assert.equal(
-            receivedMenusPayload.some((m) => m.menu_id === '660e8400-e29b-41d4-a716-446655440005'),
+            receivedMenusPayload.some((m) => m.id === '660e8400-e29b-41d4-a716-446655440005'),
             false,
         );
 
@@ -692,14 +712,17 @@ test('Milestone [AI-Proxy] gateway HTTP client, validasi RBAC/Joi, proxy FastAPI
     });
 
     await t.test('6. Prediksi top-menus & busy-hours mendukung jalur FastAPI normal dan fallback DB', async () => {
-        // Jalur normal top-menus
-        aiGateway.getTopMenusPrediction = async () => ({
-            horizon: '3m',
-            predictions: [
-                { menu_code: 'MNU024', predicted_qty: 1200, confidence: 0.91 },
-                { menu_id: '660e8400-e29b-41d4-a716-446655440002', predicted_qty: 980, confidence: 0.85 },
-            ],
-        });
+        // Jalur normal top-menus (termasuk verifikasi confidence null dan angka desimal tetap terjaga)
+        aiGateway.getTopMenusPrediction = async (args) => {
+            assert.ok(Array.isArray(args.menus) && args.menus.length === 5);
+            return {
+                horizon: '3m',
+                predictions: [
+                    { menu_code: 'MNU024', predicted_qty: 1200, confidence: 0.91 },
+                    { menu_id: '660e8400-e29b-41d4-a716-446655440002', predicted_qty: 37.33, confidence: null },
+                ],
+            };
+        };
 
         const topNormal = await requestJson(
             baseUrl,
@@ -711,6 +734,8 @@ test('Milestone [AI-Proxy] gateway HTTP client, validasi RBAC/Joi, proxy FastAPI
         assert.equal(topNormal.body.data.is_fallback, false);
         assert.equal(topNormal.body.data.predictions[0].menu_name, 'Wedang Uwuh BuNgadi');
         assert.equal(topNormal.body.data.predictions[0].predicted_qty, 1200);
+        assert.equal(topNormal.body.data.predictions[1].predicted_qty, 37.33);
+        assert.equal(topNormal.body.data.predictions[1].confidence, null);
 
         // Jalur fallback top-menus
         aiGateway.getTopMenusPrediction = async () => {
@@ -726,11 +751,14 @@ test('Milestone [AI-Proxy] gateway HTTP client, validasi RBAC/Joi, proxy FastAPI
         assert.equal(topFallback.body.data.predictions.length, 2);
         assert.equal(topFallback.body.data.predictions[0].menu_name, 'Oseng Mercon Sapi');
 
-        // Jalur normal busy-hours (admin)
+        // Jalur normal busy-hours (admin) termasuk angka desimal dari FastAPI AE
         aiGateway.getBusyHoursPrediction = async () => ({
             horizon: '1m',
-            predictions_hourly: [{ hour: 19, predicted_orders: 52, crowd_level: 'ramai' }],
-            predictions_daily: [{ day_of_week: 0, day_name: 'Minggu', predicted_orders: 185, crowd_level: 'ramai' }],
+            predictions_hourly: [
+                { hour: 10, predicted_orders: 0.68, crowd_level: 'normal' },
+                { hour: 19, predicted_orders: 52, crowd_level: 'ramai' },
+            ],
+            predictions_daily: [{ day_of_week: 0, day_name: 'Minggu', predicted_orders: 35.94, crowd_level: 'ramai' }],
         });
 
         const busyNormal = await requestJson(
@@ -741,10 +769,12 @@ test('Milestone [AI-Proxy] gateway HTTP client, validasi RBAC/Joi, proxy FastAPI
         assert.equal(busyNormal.status, 200);
         assert.equal(busyNormal.body.data.is_fallback, false);
         assert.equal(busyNormal.body.data.predictions_hourly.length, 24);
+        assert.equal(busyNormal.body.data.predictions_hourly[10].predicted_orders, 0.68);
         assert.equal(busyNormal.body.data.predictions_hourly[19].label, '19:00');
         assert.equal(busyNormal.body.data.predictions_hourly[19].predicted_orders, 52);
         assert.equal(busyNormal.body.data.predictions_daily.length, 7);
         assert.equal(busyNormal.body.data.predictions_daily[6].day_name, 'Minggu');
+        assert.equal(busyNormal.body.data.predictions_daily[6].predicted_orders, 35.94);
 
         // Jalur fallback busy-hours (admin)
         aiGateway.getBusyHoursPrediction = async () => {

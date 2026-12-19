@@ -47,6 +47,36 @@ function formatRupiah(amount) {
     return `Rp${Number(amount || 0).toLocaleString('id-ID')}`;
 }
 
+function roundMetric(value) {
+    const num = Number(value);
+    if (!Number.isFinite(num)) {
+        return 0;
+    }
+    return Math.max(0, Math.round(num * 100) / 100);
+}
+
+function formatMenuForAiService(menu) {
+    const tags = [];
+    if (menu.is_best_seller) tags.push('best_seller');
+    if (menu.is_group_friendly) tags.push('group_friendly');
+    if (menu.is_addon) tags.push('addon');
+
+    return {
+        id: menu.id,
+        name: menu.name,
+        category: menu.category,
+        price: Number(menu.price),
+        is_available: Boolean(menu.is_available),
+        portions: Number(menu.portions || 1),
+        sold_count: Number(menu.sold_count || 0),
+        is_addon: Boolean(menu.is_addon),
+        spicy_level: menu.spicy_level || '',
+        description: menu.description || '',
+        portion_weight: menu.portion_weight || '',
+        tags,
+    };
+}
+
 function formatHourLabel(hour) {
     return `${String(hour).padStart(2, '0')}:00`;
 }
@@ -396,26 +426,13 @@ async function consultAssistant(input) {
     const availableIndex = buildMenuCatalogIndex(availableMenus);
 
     const gatewayPayload = {
+        menus: availableMenus.slice(0, 500).map(formatMenuForAiService),
         prompt: input.prompt,
         people: input.people ?? null,
         budget: input.budget ?? null,
+        table_id: tableId,
         preferences: input.preferences || [],
         excluded: input.excluded || [],
-        available_menus: availableMenus.map((menu) => ({
-            menu_id: menu.id,
-            menu_code: menu.menu_code,
-            name: menu.name,
-            category: menu.category,
-            price: menu.price,
-            description: menu.description,
-            variants: menu.variants,
-            portions: menu.portions,
-            spicy_level: menu.spicy_level,
-            portion_weight: menu.portion_weight,
-            is_group_friendly: menu.is_group_friendly,
-            is_addon: menu.is_addon,
-            sold_count: menu.sold_count,
-        })),
     };
 
     let reply = '';
@@ -551,7 +568,11 @@ async function getTopMenusPrediction({
     let predictions = [];
 
     try {
-        const upstream = await aiGateway.getTopMenusPrediction({ horizon, limit });
+        const upstream = await aiGateway.getTopMenusPrediction({
+            horizon,
+            limit,
+            menus: allMenus.slice(0, 500).map(formatMenuForAiService),
+        });
         const seenMenuIds = new Set();
 
         for (const item of upstream.predictions || []) {
@@ -561,13 +582,15 @@ async function getTopMenusPrediction({
             }
             seenMenuIds.add(menu.id);
 
-            const rawQty = Number(item.predicted_qty ?? item.qty ?? item.predicted_sales ?? 0);
-            const predictedQty = Number.isFinite(rawQty) ? Math.max(0, Math.round(rawQty)) : 0;
+            const predictedQty = roundMetric(item.predicted_qty ?? item.qty ?? item.predicted_sales ?? 0);
 
-            const rawConf = Number(item.confidence);
-            const confidence = Number.isFinite(rawConf)
-                ? Number(Math.min(1, Math.max(0, rawConf)).toFixed(2))
-                : 0.75;
+            let confidence = null;
+            if (item.confidence !== null && item.confidence !== undefined) {
+                const rawConf = Number(item.confidence);
+                if (Number.isFinite(rawConf)) {
+                    confidence = Number(Math.min(1, Math.max(0, rawConf)).toFixed(2));
+                }
+            }
 
             predictions.push({
                 menu_id: menu.id,
@@ -582,7 +605,10 @@ async function getTopMenusPrediction({
             }
         }
 
-        if (predictions.length === 0) {
+        if (upstream.is_fallback) {
+            isFallback = true;
+            fallbackReason = normalizeFallbackReason(upstream.fallback_reason);
+        } else if (predictions.length === 0) {
             isFallback = true;
             fallbackReason = AI_FALLBACK_REASONS.UNAVAILABLE;
         }
@@ -591,7 +617,7 @@ async function getTopMenusPrediction({
         fallbackReason = normalizeFallbackReason(err.fallbackReason);
     }
 
-    if (isFallback) {
+    if (isFallback && predictions.length === 0) {
         const spanMonths = await getHistoricalSpanMonths();
         predictions = allMenus.slice(0, limit).map((menu, index) => ({
             menu_id: menu.id,
@@ -621,9 +647,8 @@ function normalizeHourlyPredictions(rawHourly) {
         if (!Number.isInteger(hour) || hour < 0 || hour > 23) {
             continue;
         }
-        const rawOrders = Number(item.predicted_orders ?? item.orders ?? 0);
         hourMap.set(hour, {
-            predicted_orders: Number.isFinite(rawOrders) ? Math.max(0, Math.round(rawOrders)) : 0,
+            predicted_orders: roundMetric(item.predicted_orders ?? item.orders ?? 0),
             crowd_level: item.crowd_level,
         });
     }
@@ -665,9 +690,8 @@ function normalizeDailyPredictions(rawDaily) {
             continue;
         }
 
-        const rawOrders = Number(item.predicted_orders ?? item.orders ?? 0);
         dayMap.set(dayOfWeek, {
-            predicted_orders: Number.isFinite(rawOrders) ? Math.max(0, Math.round(rawOrders)) : 0,
+            predicted_orders: roundMetric(item.predicted_orders ?? item.orders ?? 0),
             crowd_level: item.crowd_level,
         });
     }
@@ -710,13 +734,17 @@ async function getBusyHoursPrediction({ horizon = AI_HORIZONS.ONE_MONTH } = {}) 
         } else {
             predictionsHourly = normalizeHourlyPredictions(upstream.predictions_hourly);
             predictionsDaily = normalizeDailyPredictions(upstream.predictions_daily);
+            if (upstream.is_fallback) {
+                isFallback = true;
+                fallbackReason = normalizeFallbackReason(upstream.fallback_reason);
+            }
         }
     } catch (err) {
         isFallback = true;
         fallbackReason = normalizeFallbackReason(err.fallbackReason);
     }
 
-    if (isFallback) {
+    if (isFallback && predictionsHourly.length === 0 && predictionsDaily.length === 0) {
         const [busyStats, spanMonths] = await Promise.all([
             analyticsService.getBusyHours({ period: 'all' }),
             getHistoricalSpanMonths(),
