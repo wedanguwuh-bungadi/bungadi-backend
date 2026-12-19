@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS orders (
   cash_received  INTEGER CHECK (cash_received >= 0),
   cash_change    INTEGER CHECK (cash_change >= 0),
   cashier_id     UUID REFERENCES users(id) ON DELETE SET NULL,
+  pay_separately BOOLEAN NOT NULL DEFAULT false,
   status_history JSONB NOT NULL DEFAULT '[]'::jsonb,
   data_source    VARCHAR(20) NOT NULL DEFAULT 'live' CHECK (data_source IN ('live', 'sintetis')),
   season         VARCHAR(20) CHECK (season IN ('Hujan', 'Kemarau')),
@@ -90,6 +91,10 @@ CREATE TABLE IF NOT EXISTS orders (
   created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Migrasi kolom tambahan yang idempoten untuk database yang sudah terisi data
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS pay_separately BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS group_order_ids UUID[];
 
 -- 5. Rincian item pesanan (menyimpan snapshot nama & harga satuan saat pesan)
 CREATE TABLE IF NOT EXISTS order_items (
@@ -109,6 +114,7 @@ CREATE TABLE IF NOT EXISTS order_items (
 CREATE TABLE IF NOT EXISTS payments (
   id                      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   order_id                UUID NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  group_order_ids         UUID[],
   method                  VARCHAR(20) NOT NULL CHECK (
     method IN ('midtrans', 'qris', 'kasir', 'tunai')
   ),

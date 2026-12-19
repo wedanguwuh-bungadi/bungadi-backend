@@ -135,6 +135,13 @@ function createInMemoryDb() {
             return { rows: match ? [{ ...match }] : [] };
         }
 
+        if (normalized.includes('FROM tables WHERE UPPER(code) = $1')) {
+            const match = state.tables.find(
+                (t) => t.code.toUpperCase() === String(params[0]).toUpperCase(),
+            );
+            return { rows: match ? [{ ...match }] : [] };
+        }
+
         if (normalized.includes('FROM menus WHERE id = ANY($1::uuid[])')) {
             const ids = new Set(params[0] || []);
             return { rows: state.menus.filter((m) => ids.has(m.id)).map((m) => ({ ...m })) };
@@ -146,6 +153,18 @@ function createInMemoryDb() {
             for (const order of state.orders) {
                 if (regex.test(order.order_code)) {
                     const num = Number(order.order_code.split('-').pop());
+                    if (num > maxSeq) maxSeq = num;
+                }
+            }
+            return { rows: [{ max_seq: maxSeq }] };
+        }
+
+        if (normalized.includes('MAX(SUBSTRING(midtrans_order_id')) {
+            const regex = new RegExp(params[0]);
+            let maxSeq = 0;
+            for (const payment of state.payments) {
+                if (payment.midtrans_order_id && regex.test(payment.midtrans_order_id)) {
+                    const num = Number(payment.midtrans_order_id.split('-').pop());
                     if (num > maxSeq) maxSeq = num;
                 }
             }
@@ -172,6 +191,7 @@ function createInMemoryDb() {
                 cashier_id: null,
                 status_history: JSON.parse(params[11]),
                 data_source: 'live',
+                pay_separately: Boolean(params[13]),
                 paid_at: null,
                 created_at: now,
                 updated_at: now,
@@ -212,9 +232,15 @@ function createInMemoryDb() {
 
         if (
             normalized.includes('FROM payments') &&
-            normalized.includes('midtrans_order_id = $1')
+            normalized.includes('UPPER(midtrans_order_id) = UPPER($1)')
         ) {
-            const match = state.payments.find((p) => p.midtrans_order_id === params[0]);
+            const requireGroup = normalized.includes('group_order_ids IS NOT NULL');
+            const match = state.payments.find(
+                (p) =>
+                    p.midtrans_order_id &&
+                    p.midtrans_order_id.toUpperCase() === String(params[0]).toUpperCase() &&
+                    (!requireGroup || (Array.isArray(p.group_order_ids) && p.group_order_ids.length > 0)),
+            );
             return { rows: match ? [{ ...match }] : [] };
         }
 
@@ -234,7 +260,13 @@ function createInMemoryDb() {
             normalized.includes('midtrans_order_id IS NOT NULL')
         ) {
             const rows = state.payments
-                .filter((p) => p.order_id === params[0] && p.midtrans_order_id)
+                .filter(
+                    (p) =>
+                        (p.order_id === params[0] ||
+                            (Array.isArray(p.group_order_ids) &&
+                                p.group_order_ids.includes(params[0]))) &&
+                        p.midtrans_order_id,
+                )
                 .sort((a, b) => (b.seq || 0) - (a.seq || 0))
                 .slice(0, 1)
                 .map((p) => ({ id: p.id }));
@@ -242,11 +274,17 @@ function createInMemoryDb() {
         }
 
         if (
-            normalized.includes('FROM payments WHERE order_id = $1') &&
+            normalized.includes('FROM payments WHERE') &&
             normalized.includes('midtrans_order_id IS NOT NULL')
         ) {
             const rows = state.payments
-                .filter((p) => p.order_id === params[0] && p.midtrans_order_id)
+                .filter(
+                    (p) =>
+                        (p.order_id === params[0] ||
+                            (Array.isArray(p.group_order_ids) &&
+                                p.group_order_ids.includes(params[0]))) &&
+                        p.midtrans_order_id,
+                )
                 .sort((a, b) => (b.seq || 0) - (a.seq || 0))
                 .slice(0, 1)
                 .map((p) => ({ ...p }));
@@ -255,11 +293,50 @@ function createInMemoryDb() {
 
         if (normalized.includes('FROM payments WHERE order_id = $1')) {
             const rows = state.payments
-                .filter((p) => p.order_id === params[0])
+                .filter(
+                    (p) =>
+                        p.order_id === params[0] ||
+                        (Array.isArray(p.group_order_ids) && p.group_order_ids.includes(params[0])),
+                )
                 .sort((a, b) => (b.seq || 0) - (a.seq || 0))
                 .slice(0, 1)
                 .map((p) => ({ ...p }));
             return { rows };
+        }
+
+        if (
+            normalized.startsWith(
+                'INSERT INTO payments (order_id, group_order_ids, method, status, amount, midtrans_order_id)',
+            )
+        ) {
+            if (state.payments.some((p) => p.midtrans_order_id === params[5])) {
+                const err = new Error('duplicate key value violates unique constraint');
+                err.code = '23505';
+                throw err;
+            }
+            seqCounter += 1;
+            const now = new Date(Date.now() + seqCounter).toISOString();
+            const payment = {
+                id: crypto.randomUUID(),
+                order_id: params[0],
+                group_order_ids: [...(params[1] || [])],
+                method: params[2],
+                status: params[3],
+                amount: params[4],
+                midtrans_order_id: params[5],
+                midtrans_transaction_id: null,
+                snap_token: null,
+                redirect_url: null,
+                qris_url: null,
+                raw_notification: null,
+                verified_by: null,
+                paid_at: null,
+                created_at: now,
+                updated_at: now,
+                seq: seqCounter,
+            };
+            state.payments.push(payment);
+            return { rows: [{ ...payment }] };
         }
 
         if (
@@ -388,6 +465,31 @@ function createInMemoryDb() {
                 txState.releaseLock = await acquireLock();
             }
 
+            if (normalized.includes('table_id = $1')) {
+                const onlyGroup = normalized.includes('pay_separately = false');
+                const rows = state.orders
+                    .filter(
+                        (o) =>
+                            o.table_id === params[0] &&
+                            o.data_source === 'live' &&
+                            o.order_status === params[1] &&
+                            o.payment_status !== params[2] &&
+                            (!onlyGroup || !o.pay_separately),
+                    )
+                    .sort((a, b) => new Date(a.created_at) - new Date(b.created_at))
+                    .map((o) => ({ ...o }));
+                return { rows };
+            }
+
+            if (normalized.includes('WHERE id = ANY($1::uuid[])')) {
+                const ids = new Set(params[0] || []);
+                const rows = state.orders
+                    .filter((o) => ids.has(o.id) && o.data_source === 'live')
+                    .sort((a, b) => new Date(a.created_at) - new Date(b.created_at))
+                    .map((o) => ({ ...o }));
+                return { rows };
+            }
+
             const key = String(params[0]).trim();
             const isUuid = normalized.includes('WHERE id = $1');
             const match = state.orders.find((o) => {
@@ -395,6 +497,15 @@ function createInMemoryDb() {
                 return isUuid ? o.id === key : o.order_code.toUpperCase() === key.toUpperCase();
             });
             return { rows: match ? [{ ...match }] : [] };
+        }
+
+        if (normalized.includes('FROM orders WHERE id = ANY($1::uuid[])')) {
+            const ids = new Set(params[0] || []);
+            const rows = state.orders
+                .filter((o) => ids.has(o.id) && o.data_source === 'live')
+                .sort((a, b) => new Date(a.created_at) - new Date(b.created_at))
+                .map((o) => ({ ...o }));
+            return { rows };
         }
 
         if (normalized.includes('FROM orders WHERE') && normalized.includes('LIMIT 1')) {
@@ -440,6 +551,14 @@ function createInMemoryDb() {
             const order = state.orders.find((o) => o.id === params[1]);
             if (!order) return { rows: [] };
             order.payment_status = params[0];
+            order.updated_at = new Date().toISOString();
+            return { rows: [{ ...order }] };
+        }
+
+        if (normalized.startsWith('UPDATE orders SET pay_separately = $1 WHERE id = $2')) {
+            const order = state.orders.find((o) => o.id === params[1]);
+            if (!order) return { rows: [] };
+            order.pay_separately = Boolean(params[0]);
             order.updated_at = new Date().toISOString();
             return { rows: [{ ...order }] };
         }
@@ -1281,6 +1400,169 @@ test('Milestone [Midtrans] pembayaran sandbox, webhook idempoten, dan cek status
                 assert.equal(statusCallCount, 1);
             } finally {
                 kitchenSocket.close();
+            }
+        },
+    );
+
+    await t.test(
+        'Group Order Midtrans: POST /payments/midtrans/table/:code, webhook grup, dan GET .../table-payments/:code/status',
+        async () => {
+            const db = createInMemoryDb();
+            pool.query = db.query;
+            pool.connect = db.connect;
+
+            const capturedPayloads = [];
+            midtransGateway.createSnapTransaction = async (payload) => {
+                capturedPayloads.push(payload);
+                return {
+                    token: `snap-group-${capturedPayloads.length}`,
+                    redirect_url: `https://app.sandbox.midtrans.com/snap/v2/vtweb/snap-group-${capturedPayloads.length}`,
+                };
+            };
+
+            const createCustomOrder = async ({ customer_name, payment_method, pay_separately }) => {
+                const res = await fetch(`${baseUrl}/api/v1/orders`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        order_type: 'meja',
+                        table_id: SAMPLE_TABLES[0].id,
+                        customer_name,
+                        payment_method,
+                        pay_separately,
+                        items: [{ menu_id: SAMPLE_MENUS[0].id, quantity: 1 }], // 15000
+                    }),
+                });
+                assert.equal(res.status, 201);
+                return (await res.json()).data;
+            };
+
+            // 1. Buat 2 order grup (15rb + 15rb = 30rb) dan 1 order bayar sendiri (15rb)
+            const g1 = await createCustomOrder({
+                customer_name: 'Grup 1',
+                payment_method: 'midtrans',
+                pay_separately: false,
+            });
+            const g2 = await createCustomOrder({
+                customer_name: 'Grup 2',
+                payment_method: 'kasir',
+                pay_separately: false,
+            });
+            const sep = await createCustomOrder({
+                customer_name: 'Sendiri',
+                payment_method: 'midtrans',
+                pay_separately: true,
+            });
+
+            const createGroupRes = await fetch(`${baseUrl}/api/v1/payments/midtrans/table/m01`, {
+                method: 'POST',
+            });
+            const createGroupBody = await createGroupRes.json();
+            assert.equal(createGroupRes.status, 201);
+            assert.match(createGroupBody.data.group_payment_code, /^GRP-M01-\d{8}-0001$/);
+            assert.deepEqual(createGroupBody.data.order_codes, [g1.order_code, g2.order_code]);
+            assert.equal(createGroupBody.data.total_amount, 30000);
+            assert.equal(createGroupBody.data.snap_token, 'snap-group-1');
+            assert.equal(capturedPayloads[0].transaction_details.gross_amount, 30000);
+
+            // 2. Webhook settlement grup melunasi g1 & g2 sekaligus + emit order:paid, membiarkan sep tetap belum_bayar
+            const kitchenSocket = await connectSocketClient(baseUrl, dapurToken);
+            const guestSocket = await connectSocketClient(baseUrl);
+            try {
+                await guestSocket.emitWithAck('join:table', { table_code: 'M01' });
+
+                const webhookPayload = {
+                    order_id: createGroupBody.data.group_payment_code,
+                    status_code: '200',
+                    gross_amount: '30000.00',
+                    transaction_status: 'settlement',
+                    transaction_id: 'mid-grp-tx-1',
+                };
+                const webhookRes = await fetch(`${baseUrl}/api/v1/payments/midtrans/webhook`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        ...webhookPayload,
+                        signature_key: createMidtransSignature(
+                            webhookPayload,
+                            process.env.MIDTRANS_SERVER_KEY,
+                        ),
+                    }),
+                });
+                const webhookBody = await webhookRes.json();
+                assert.equal(webhookRes.status, 200);
+                assert.equal(
+                    webhookBody.data.group_payment_code,
+                    createGroupBody.data.group_payment_code,
+                );
+                assert.deepEqual(webhookBody.data.order_codes, [g1.order_code, g2.order_code]);
+
+                const paidEvents = [
+                    await kitchenSocket.waitForEvent('order:paid'),
+                    await kitchenSocket.waitForEvent('order:paid'),
+                ];
+                assert.deepEqual(
+                    paidEvents.map((ev) => ev.order_code).sort(),
+                    [g1.order_code, g2.order_code].sort(),
+                );
+
+                // sep tetap belum_bayar
+                const sepBody = await (
+                    await fetch(`${baseUrl}/api/v1/orders/${sep.order_code}`)
+                ).json();
+                assert.equal(sepBody.data.payment_status, 'belum_bayar');
+
+                // Tidak ada lagi tagihan grup tersisa -> 409
+                const emptyGroupRes = await fetch(`${baseUrl}/api/v1/payments/midtrans/table/M01`, {
+                    method: 'POST',
+                });
+                const emptyGroupBody = await emptyGroupRes.json();
+                assert.equal(emptyGroupRes.status, 409);
+                assert.equal(emptyGroupBody.message, 'Tidak ada tagihan grup di meja ini.');
+
+                // 3. Ubah sep ikut grup lagi dan cek sinkronisasi GET /table-payments/:group_payment_code/status
+                await fetch(`${baseUrl}/api/v1/orders/${sep.order_code}/split`, {
+                    method: 'PATCH',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ pay_separately: false }),
+                });
+
+                const groupPay2 = (
+                    await (
+                        await fetch(`${baseUrl}/api/v1/payments/midtrans/table/M01`, {
+                            method: 'POST',
+                        })
+                    ).json()
+                ).data;
+                assert.match(groupPay2.group_payment_code, /^GRP-M01-\d{8}-0002$/);
+                assert.deepEqual(groupPay2.order_codes, [sep.order_code]);
+
+                midtransGateway.getTransactionStatus = async (code) => {
+                    assert.equal(code, groupPay2.group_payment_code);
+                    return {
+                        order_id: code,
+                        transaction_id: 'mid-grp-tx-2',
+                        gross_amount: '15000.00',
+                        transaction_status: 'settlement',
+                        status_code: '200',
+                    };
+                };
+
+                const syncGroupRes = await fetch(
+                    `${baseUrl}/api/v1/payments/midtrans/table-payments/${groupPay2.group_payment_code}/status`,
+                );
+                const syncGroupBody = await syncGroupRes.json();
+                assert.equal(syncGroupRes.status, 200);
+                assert.equal(syncGroupBody.data.group_payment_code, groupPay2.group_payment_code);
+                assert.equal(syncGroupBody.data.transaction_status, 'settlement');
+                assert.equal(syncGroupBody.data.payment_status, 'lunas');
+                assert.deepEqual(syncGroupBody.data.order_codes, [sep.order_code]);
+
+                const thirdPaid = await kitchenSocket.waitForEvent('order:paid');
+                assert.equal(thirdPaid.order_code, sep.order_code);
+            } finally {
+                kitchenSocket.close();
+                guestSocket.close();
             }
         },
     );

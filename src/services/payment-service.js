@@ -9,6 +9,7 @@ const {
     PUBLIC_PAYMENT_METHODS,
 } = require('../constants/order');
 const {
+    getWibDateString,
     buildOrderLookupCondition,
     fetchTableSummary,
     loadOrderItemsByOrderIds,
@@ -38,19 +39,31 @@ function resolveNextMidtransOrderId(orderCode, existingPayments = []) {
     return `${orderCode}-${maxAttempt + 1}`;
 }
 
-function buildMidtransSnapPayload(order, items, table, midtransOrderId) {
-    const grossAmount = Number(order.total_amount);
-    const customerLabel =
-        order.customer_name ||
-        (table ? `Pelanggan ${table.code}` : 'Pelanggan BUNGADI');
+async function generateNextGroupPaymentCode(client, tableCode) {
+    const dateCompact = getWibDateString(new Date()).replace(/-/g, '');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+        `group_payment_code_${tableCode}_${dateCompact}`,
+    ]);
 
+    const seqRes = await client.query(
+        `SELECT COALESCE(MAX(SUBSTRING(midtrans_order_id FROM '[0-9]+$')::int), 0) AS max_seq
+         FROM payments
+         WHERE midtrans_order_id ~ $1`,
+        [`^GRP-${escapeRegex(tableCode)}-${dateCompact}-[0-9]+$`],
+    );
+
+    const nextSeq = Number(seqRes.rows[0]?.max_seq || 0) + 1;
+    return `GRP-${tableCode}-${dateCompact}-${String(nextSeq).padStart(4, '0')}`;
+}
+
+function buildMidtransSnapPayload({ midtransOrderId, grossAmount, customerLabel, items = [] }) {
     const payload = {
         transaction_details: {
             order_id: midtransOrderId,
-            gross_amount: grossAmount,
+            gross_amount: Number(grossAmount),
         },
         customer_details: {
-            first_name: String(customerLabel).slice(0, 255),
+            first_name: String(customerLabel || 'Pelanggan BUNGADI').slice(0, 255),
         },
         custom_expiry: {
             expiry_duration: MIDTRANS_EXPIRY_MINUTES,
@@ -77,7 +90,7 @@ function buildMidtransSnapPayload(order, items, table, midtransOrderId) {
             0,
         );
 
-        if (itemsTotal === grossAmount) {
+        if (itemsTotal === Number(grossAmount)) {
             payload.item_details = itemDetails;
         }
     }
@@ -171,6 +184,36 @@ function mapMidtransTransactionStatus(transactionStatus, fraudStatus) {
     }
 }
 
+async function formatOrdersWithRelations(client, orderRows, { includeCashierFields = false } = {}) {
+    if (!Array.isArray(orderRows) || orderRows.length === 0) {
+        return [];
+    }
+
+    const orderIds = orderRows.map((row) => row.id);
+    const itemsMap = await loadOrderItemsByOrderIds(client, orderIds);
+    const tableCache = new Map();
+
+    const formatted = [];
+    for (const row of orderRows) {
+        let table = null;
+        if (row.table_id) {
+            if (!tableCache.has(row.table_id)) {
+                tableCache.set(row.table_id, await fetchTableSummary(client, row.table_id));
+            }
+            table = tableCache.get(row.table_id);
+        }
+
+        formatted.push(
+            formatOrder(row, itemsMap.get(row.id) || [], {
+                table,
+                includeCashierFields,
+            }),
+        );
+    }
+
+    return formatted;
+}
+
 async function markOrderPaidAtCashier(client, orderRow, { cashReceived, cashChange, cashierId, paidAt }) {
     const currentHistory = Array.isArray(orderRow.status_history) ? orderRow.status_history : [];
     const updatedHistory = [...currentHistory, { status: ORDER_STATUSES.DITERIMA, at: paidAt }];
@@ -207,6 +250,32 @@ async function markOrderPaidAtCashier(client, orderRow, { cashReceived, cashChan
     );
 
     return updatedRes.rows[0];
+}
+
+async function markOrderPaidByMidtrans(client, orderRow, paidAt) {
+    const currentHistory = Array.isArray(orderRow.status_history) ? orderRow.status_history : [];
+    const updatedHistory = [...currentHistory, { status: ORDER_STATUSES.DITERIMA, at: paidAt }];
+
+    const updatedOrderRes = await client.query(
+        `UPDATE orders
+         SET payment_method = $1,
+             payment_status = $2,
+             order_status = $3,
+             status_history = $4::jsonb,
+             paid_at = $5
+         WHERE id = $6
+         RETURNING *`,
+        [
+            PUBLIC_PAYMENT_METHODS.MIDTRANS,
+            PAYMENT_STATUSES.LUNAS,
+            ORDER_STATUSES.DITERIMA,
+            JSON.stringify(updatedHistory),
+            paidAt,
+            orderRow.id,
+        ],
+    );
+
+    return updatedOrderRes.rows[0];
 }
 
 /**
@@ -251,13 +320,7 @@ async function confirmCashierOrder(orderCodeOrId, { cash_received: cashReceived 
             paidAt,
         });
 
-        const [table, itemsMap] = await Promise.all([
-            fetchTableSummary(client, updatedRow.table_id),
-            loadOrderItemsByOrderIds(client, [updatedRow.id]),
-        ]);
-
-        const realtimeOrder = formatOrder(updatedRow, itemsMap.get(updatedRow.id) || [], {
-            table,
+        const [realtimeOrder] = await formatOrdersWithRelations(client, [updatedRow], {
             includeCashierFields: true,
         });
 
@@ -277,7 +340,8 @@ async function confirmCashierOrder(orderCodeOrId, { cash_received: cashReceived 
 }
 
 /**
- * Melunaskan seluruh pesanan menunggu pembayaran pada satu meja sekaligus (rombongan).
+ * Melunaskan pesanan grup (pay_separately = false) di satu meja sekaligus,
+ * atau seluruh pesanan meja jika include_separate = true.
  */
 async function confirmCashierTable(tableCode, payload = {}, actorUser) {
     return withTransaction(async (client) => {
@@ -298,6 +362,9 @@ async function confirmCashierTable(tableCode, payload = {}, actorUser) {
             name: tableRow.name,
         };
 
+        const includeSeparate = payload?.include_separate === true;
+        const separateClause = includeSeparate ? '' : 'AND pay_separately = false';
+
         const pendingRes = await client.query(
             `SELECT *
              FROM orders
@@ -305,13 +372,17 @@ async function confirmCashierTable(tableCode, payload = {}, actorUser) {
                AND data_source = 'live'
                AND order_status = $2
                AND payment_status <> $3
+               ${separateClause}
              ORDER BY created_at ASC
              FOR UPDATE`,
             [table.id, ORDER_STATUSES.MENUNGGU_PEMBAYARAN, PAYMENT_STATUSES.LUNAS],
         );
 
         if (pendingRes.rows.length === 0) {
-            throw new AppError('Tidak ada pesanan yang menunggu pembayaran pada meja ini.', 409);
+            const message = includeSeparate
+                ? 'Tidak ada pesanan yang menunggu pembayaran pada meja ini.'
+                : 'Tidak ada tagihan grup di meja ini.';
+            throw new AppError(message, 409);
         }
 
         const pendingOrders = pendingRes.rows;
@@ -352,10 +423,13 @@ async function confirmCashierTable(tableCode, payload = {}, actorUser) {
             );
         }
 
+        const orderCodes = realtimeOrders.map((order) => order.order_code);
+
         return {
             responseData: {
                 table,
-                order_codes: realtimeOrders.map((order) => order.order_code),
+                order_codes: orderCodes,
+                orders: orderCodes,
                 confirmed_count: realtimeOrders.length,
                 total_amount: totalCombinedAmount,
                 cash_received: cashReceived,
@@ -368,7 +442,7 @@ async function confirmCashierTable(tableCode, payload = {}, actorUser) {
 }
 
 /**
- * Membuat transaksi Midtrans Snap Sandbox (countdown 5 menit & suffix retry unik per percobaan).
+ * Membuat transaksi Midtrans Snap Sandbox untuk satu pesanan (countdown 5 menit & suffix retry unik).
  */
 async function createMidtransPayment(orderCodeOrId) {
     const reservation = await withTransaction(async (client) => {
@@ -399,17 +473,15 @@ async function createMidtransPayment(orderCodeOrId) {
             throw new AppError('Nominal pembayaran harus lebih besar dari 0.', 422);
         }
 
-        const [existingPaymentsRes, table, itemsMap] = await Promise.all([
-            client.query(
-                `SELECT midtrans_order_id
-                 FROM payments
-                 WHERE order_id = $1
-                   AND midtrans_order_id IS NOT NULL`,
-                [existing.id],
-            ),
-            fetchTableSummary(client, existing.table_id),
-            loadOrderItemsByOrderIds(client, [existing.id]),
-        ]);
+        const existingPaymentsRes = await client.query(
+            `SELECT midtrans_order_id
+             FROM payments
+             WHERE order_id = $1
+               AND midtrans_order_id IS NOT NULL`,
+            [existing.id],
+        );
+        const table = await fetchTableSummary(client, existing.table_id);
+        const itemsMap = await loadOrderItemsByOrderIds(client, [existing.id]);
 
         const midtransOrderId = resolveNextMidtransOrderId(
             existing.order_code,
@@ -438,12 +510,16 @@ async function createMidtransPayment(orderCodeOrId) {
         };
     });
 
-    const snapPayload = buildMidtransSnapPayload(
-        reservation.order,
-        reservation.items,
-        reservation.table,
-        reservation.midtransOrderId,
-    );
+    const customerLabel =
+        reservation.order.customer_name ||
+        (reservation.table ? `Pelanggan ${reservation.table.code}` : 'Pelanggan BUNGADI');
+
+    const snapPayload = buildMidtransSnapPayload({
+        midtransOrderId: reservation.midtransOrderId,
+        grossAmount: reservation.order.total_amount,
+        customerLabel,
+        items: reservation.items,
+    });
 
     const expiresAt = new Date(Date.now() + MIDTRANS_EXPIRY_MINUTES * 60 * 1000).toISOString();
     let snapResponse;
@@ -548,6 +624,202 @@ async function createMidtransPayment(orderCodeOrId) {
     });
 }
 
+/**
+ * Membuat satu transaksi Midtrans Snap gabungan untuk seluruh pesanan grup (pay_separately = false) di satu meja.
+ */
+async function createGroupMidtransPayment(tableCode) {
+    const reservation = await withTransaction(async (client) => {
+        const normalizedCode = String(tableCode || '').trim().toUpperCase();
+        const tableRes = await client.query(
+            'SELECT id, code, name FROM tables WHERE UPPER(code) = $1 LIMIT 1',
+            [normalizedCode],
+        );
+
+        if (tableRes.rows.length === 0) {
+            throw new AppError('Meja dengan kode tersebut tidak ditemukan.', 404);
+        }
+
+        const tableRow = tableRes.rows[0];
+        const table = {
+            id: tableRow.id,
+            code: tableRow.code,
+            name: tableRow.name,
+        };
+
+        const groupOrdersRes = await client.query(
+            `SELECT *
+             FROM orders
+             WHERE table_id = $1
+               AND data_source = 'live'
+               AND order_status = $2
+               AND payment_status <> $3
+               AND pay_separately = false
+             ORDER BY created_at ASC
+             FOR UPDATE`,
+            [table.id, ORDER_STATUSES.MENUNGGU_PEMBAYARAN, PAYMENT_STATUSES.LUNAS],
+        );
+
+        if (groupOrdersRes.rows.length === 0) {
+            throw new AppError('Tidak ada tagihan grup di meja ini.', 409);
+        }
+
+        const groupOrders = groupOrdersRes.rows;
+        const totalAmount = groupOrders.reduce((sum, row) => sum + Number(row.total_amount), 0);
+        if (totalAmount <= 0) {
+            throw new AppError('Nominal pembayaran grup harus lebih besar dari 0.', 422);
+        }
+
+        const orderIds = groupOrders.map((row) => row.id);
+        const itemsMap = await loadOrderItemsByOrderIds(client, orderIds);
+        const groupPaymentCode = await generateNextGroupPaymentCode(client, table.code);
+
+        const combinedItems = [];
+        for (const order of groupOrders) {
+            const orderItems = itemsMap.get(order.id) || [];
+            combinedItems.push(...orderItems);
+        }
+
+        const insertedPaymentRes = await client.query(
+            `INSERT INTO payments (order_id, group_order_ids, method, status, amount, midtrans_order_id)
+             VALUES ($1, $2::uuid[], $3, $4, $5, $6)
+             RETURNING *`,
+            [
+                groupOrders[0].id,
+                orderIds,
+                PUBLIC_PAYMENT_METHODS.MIDTRANS,
+                PAYMENT_RECORD_STATUSES.PENDING,
+                totalAmount,
+                groupPaymentCode,
+            ],
+        );
+
+        return {
+            table,
+            orders: groupOrders,
+            orderIds,
+            itemsMap,
+            combinedItems,
+            totalAmount,
+            payment: insertedPaymentRes.rows[0],
+            groupPaymentCode,
+        };
+    });
+
+    const snapPayload = buildMidtransSnapPayload({
+        midtransOrderId: reservation.groupPaymentCode,
+        grossAmount: reservation.totalAmount,
+        customerLabel: `Grup ${reservation.table.name}`,
+        items: reservation.combinedItems,
+    });
+
+    const expiresAt = new Date(Date.now() + MIDTRANS_EXPIRY_MINUTES * 60 * 1000).toISOString();
+    let snapResponse;
+
+    try {
+        snapResponse = await midtransGateway.createSnapTransaction(snapPayload);
+        if (!snapResponse || !snapResponse.token) {
+            throw new AppError('Respon Midtrans tidak menyertakan snap token.', 502);
+        }
+    } catch (err) {
+        try {
+            await pool.query('DELETE FROM payments WHERE id = $1 AND snap_token IS NULL', [
+                reservation.payment.id,
+            ]);
+        } catch (_cleanupErr) {
+            // Abaikan error cleanup agar error utama tetap dikembalikan
+        }
+
+        if (err instanceof AppError) {
+            throw err;
+        }
+        throw new AppError(
+            'Gagal membuat transaksi pembayaran Midtrans grup. Silakan coba lagi atau bayar di kasir.',
+            502,
+        );
+    }
+
+    return withTransaction(async (client) => {
+        const ordersRes = await client.query(
+            `SELECT *
+             FROM orders
+             WHERE id = ANY($1::uuid[])
+               AND data_source = 'live'
+             ORDER BY created_at ASC
+             FOR UPDATE`,
+            [reservation.orderIds],
+        );
+
+        const currentOrders = ordersRes.rows;
+        const stillEligible =
+            currentOrders.length === reservation.orderIds.length &&
+            currentOrders.every(
+                (order) =>
+                    order.order_status === ORDER_STATUSES.MENUNGGU_PEMBAYARAN &&
+                    order.payment_status !== PAYMENT_STATUSES.LUNAS &&
+                    !order.pay_separately,
+            );
+
+        if (!stillEligible) {
+            await client.query('DELETE FROM payments WHERE id = $1', [reservation.payment.id]);
+            throw new AppError(
+                'Status sebagian pesanan grup telah berubah. Silakan muat ulang tagihan meja.',
+                409,
+            );
+        }
+
+        const updatedPaymentRes = await client.query(
+            `UPDATE payments
+             SET snap_token = $1,
+                 redirect_url = $2
+             WHERE id = $3
+             RETURNING *`,
+            [snapResponse.token, snapResponse.redirect_url || null, reservation.payment.id],
+        );
+        const updatedPayment = updatedPaymentRes.rows[0];
+
+        const updatedContextEvents = [];
+        for (const order of currentOrders) {
+            const previousMethod = order.payment_method;
+            if (
+                order.payment_method !== PUBLIC_PAYMENT_METHODS.MIDTRANS ||
+                order.payment_status !== PAYMENT_STATUSES.BELUM_BAYAR
+            ) {
+                const updatedOrderRes = await client.query(
+                    `UPDATE orders
+                     SET payment_method = $1,
+                         payment_status = $2
+                     WHERE id = $3
+                     RETURNING *`,
+                    [
+                        PUBLIC_PAYMENT_METHODS.MIDTRANS,
+                        PAYMENT_STATUSES.BELUM_BAYAR,
+                        order.id,
+                    ],
+                );
+                const updatedOrder = updatedOrderRes.rows[0];
+                updatedContextEvents.push({
+                    order: formatOrder(updatedOrder, reservation.itemsMap.get(order.id) || [], {
+                        table: reservation.table,
+                    }),
+                    notifyCashier: previousMethod === PUBLIC_PAYMENT_METHODS.KASIR,
+                });
+            }
+        }
+
+        return {
+            responseData: {
+                group_payment_code: reservation.groupPaymentCode,
+                order_codes: currentOrders.map((order) => order.order_code),
+                total_amount: Number(updatedPayment.amount),
+                snap_token: updatedPayment.snap_token,
+                redirect_url: updatedPayment.redirect_url,
+                expires_at: expiresAt,
+            },
+            updatedContextEvents,
+        };
+    });
+}
+
 async function applyMidtransStatusUpdate({
     midtransOrderId,
     midtransTransactionId = null,
@@ -559,7 +831,7 @@ async function applyMidtransStatusUpdate({
         const paymentRes = await client.query(
             `SELECT *
              FROM payments
-             WHERE midtrans_order_id = $1
+             WHERE UPPER(midtrans_order_id) = UPPER($1)
              LIMIT 1
              FOR UPDATE`,
             [midtransOrderId],
@@ -570,22 +842,25 @@ async function applyMidtransStatusUpdate({
         }
 
         const paymentRow = paymentRes.rows[0];
+        const isGroup =
+            Array.isArray(paymentRow.group_order_ids) && paymentRow.group_order_ids.length > 0;
+        const targetOrderIds = isGroup ? paymentRow.group_order_ids : [paymentRow.order_id];
 
-        const orderRes = await client.query(
+        const ordersRes = await client.query(
             `SELECT *
              FROM orders
-             WHERE id = $1
+             WHERE id = ANY($1::uuid[])
                AND data_source = 'live'
-             LIMIT 1
+             ORDER BY created_at ASC
              FOR UPDATE`,
-            [paymentRow.order_id],
+            [targetOrderIds],
         );
 
-        if (orderRes.rows.length === 0) {
+        if (ordersRes.rows.length === 0) {
             throw new AppError('Pesanan tidak ditemukan.', 404);
         }
 
-        const orderRow = orderRes.rows[0];
+        const orderRows = ordersRes.rows;
 
         if (rawNotification && rawNotification.gross_amount !== undefined) {
             const parsedGross = Number(rawNotification.gross_amount);
@@ -596,9 +871,15 @@ async function applyMidtransStatusUpdate({
 
         const mapped = mapMidtransTransactionStatus(transactionStatus, fraudStatus);
         if (!mapped) {
-            if (orderRow.payment_status === PAYMENT_STATUSES.LUNAS) {
+            const allAlreadyPaid = orderRows.every(
+                (order) => order.payment_status === PAYMENT_STATUSES.LUNAS,
+            );
+            if (allAlreadyPaid) {
                 return {
-                    order: formatOrder(orderRow, [], { table: null }),
+                    isGroup,
+                    order: formatOrder(orderRows[0], [], { table: null }),
+                    orders: orderRows.map((o) => formatOrder(o, [], { table: null })),
+                    realtimeOrders: [],
                     payment: paymentRow,
                     eventType: null,
                 };
@@ -606,24 +887,15 @@ async function applyMidtransStatusUpdate({
             throw new AppError('Status transaksi Midtrans tidak dikenali.', 400);
         }
 
-        const latestPaymentRes = await client.query(
-            `SELECT id
-             FROM payments
-             WHERE order_id = $1
-               AND midtrans_order_id IS NOT NULL
-             ORDER BY created_at DESC, id DESC
-             LIMIT 1`,
-            [orderRow.id],
-        );
-
-        const isLatestAttempt = latestPaymentRes.rows[0]?.id === paymentRow.id;
         const qrisUrl = extractQrisUrl(rawNotification);
         const rawJson = rawNotification ? JSON.stringify(rawNotification) : null;
+        const unpaidActiveOrders = orderRows.filter(
+            (order) =>
+                order.payment_status !== PAYMENT_STATUSES.LUNAS &&
+                order.order_status !== ORDER_STATUSES.DIBATALKAN,
+        );
 
-        const isOrderAlreadyPaid = orderRow.payment_status === PAYMENT_STATUSES.LUNAS;
-        const isOrderCancelled = orderRow.order_status === ORDER_STATUSES.DIBATALKAN;
-
-        if (isOrderAlreadyPaid || isOrderCancelled) {
+        if (unpaidActiveOrders.length === 0) {
             const alreadyFinalSuccess =
                 mapped.isPaid &&
                 [
@@ -653,8 +925,12 @@ async function applyMidtransStatusUpdate({
                 finalPaymentRow = updatedPayRes.rows[0];
             }
 
+            const formattedOrders = orderRows.map((o) => formatOrder(o, [], { table: null }));
             return {
-                order: formatOrder(orderRow, [], { table: null }),
+                isGroup,
+                order: formattedOrders[0],
+                orders: formattedOrders,
+                realtimeOrders: [],
                 payment: finalPaymentRow,
                 eventType: null,
             };
@@ -662,10 +938,6 @@ async function applyMidtransStatusUpdate({
 
         if (mapped.isPaid) {
             const paidAt = new Date().toISOString();
-            const currentHistory = Array.isArray(orderRow.status_history)
-                ? orderRow.status_history
-                : [];
-            const updatedHistory = [...currentHistory, { status: ORDER_STATUSES.DITERIMA, at: paidAt }];
 
             const updatedPayRes = await client.query(
                 `UPDATE payments
@@ -686,35 +958,25 @@ async function applyMidtransStatusUpdate({
                 ],
             );
 
-            const updatedOrderRes = await client.query(
-                `UPDATE orders
-                 SET payment_method = $1,
-                     payment_status = $2,
-                     order_status = $3,
-                     status_history = $4::jsonb,
-                     paid_at = $5
-                 WHERE id = $6
-                 RETURNING *`,
-                [
-                    PUBLIC_PAYMENT_METHODS.MIDTRANS,
-                    PAYMENT_STATUSES.LUNAS,
-                    ORDER_STATUSES.DITERIMA,
-                    JSON.stringify(updatedHistory),
-                    paidAt,
-                    orderRow.id,
-                ],
-            );
+            const newlyPaidMap = new Map();
+            for (const orderRow of unpaidActiveOrders) {
+                const updatedRow = await markOrderPaidByMidtrans(client, orderRow, paidAt);
+                newlyPaidMap.set(updatedRow.id, updatedRow);
+            }
 
-            const updatedOrderRow = updatedOrderRes.rows[0];
-            const [table, itemsMap] = await Promise.all([
-                fetchTableSummary(client, updatedOrderRow.table_id),
-                loadOrderItemsByOrderIds(client, [updatedOrderRow.id]),
-            ]);
+            const mergedOrderRows = orderRows.map(
+                (orderRow) => newlyPaidMap.get(orderRow.id) || orderRow,
+            );
+            const formattedAll = await formatOrdersWithRelations(client, mergedOrderRows);
+            const realtimeOrders = formattedAll.filter((order) => newlyPaidMap.has(order.id));
 
             return {
-                order: formatOrder(updatedOrderRow, itemsMap.get(updatedOrderRow.id) || [], { table }),
+                isGroup,
+                order: formattedAll[0],
+                orders: formattedAll,
+                realtimeOrders,
                 payment: updatedPayRes.rows[0],
-                eventType: 'order:paid',
+                eventType: realtimeOrders.length > 0 ? 'order:paid' : null,
             };
         }
 
@@ -735,44 +997,60 @@ async function applyMidtransStatusUpdate({
             ],
         );
 
-        let finalOrderRow = orderRow;
-        let eventType = null;
-        const isMidtransActiveMethod = orderRow.payment_method === PUBLIC_PAYMENT_METHODS.MIDTRANS;
+        const updatedMap = new Map();
+        for (const orderRow of unpaidActiveOrders) {
+            if (orderRow.payment_method !== PUBLIC_PAYMENT_METHODS.MIDTRANS) {
+                continue;
+            }
 
-        if (
-            isLatestAttempt &&
-            isMidtransActiveMethod &&
-            orderRow.payment_status !== mapped.orderPaymentStatus
-        ) {
-            const updatedOrderRes = await client.query(
-                `UPDATE orders
-                 SET payment_status = $1
-                 WHERE id = $2
-                 RETURNING *`,
-                [mapped.orderPaymentStatus, orderRow.id],
+            const latestPaymentRes = await client.query(
+                `SELECT id
+                 FROM payments
+                 WHERE (order_id = $1 OR (group_order_ids IS NOT NULL AND $1 = ANY(group_order_ids)))
+                   AND midtrans_order_id IS NOT NULL
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT 1`,
+                [orderRow.id],
             );
-            finalOrderRow = updatedOrderRes.rows[0];
-            eventType = 'payment:status_updated';
+
+            const isLatestAttempt = latestPaymentRes.rows[0]?.id === paymentRow.id;
+            if (isLatestAttempt && orderRow.payment_status !== mapped.orderPaymentStatus) {
+                const updatedOrderRes = await client.query(
+                    `UPDATE orders
+                     SET payment_status = $1
+                     WHERE id = $2
+                     RETURNING *`,
+                    [mapped.orderPaymentStatus, orderRow.id],
+                );
+                updatedMap.set(orderRow.id, updatedOrderRes.rows[0]);
+            }
         }
 
-        const [table, itemsMap] =
-            eventType === 'payment:status_updated'
-                ? await Promise.all([
-                      fetchTableSummary(client, finalOrderRow.table_id),
-                      loadOrderItemsByOrderIds(client, [finalOrderRow.id]),
-                  ])
-                : [null, new Map()];
+        const mergedOrderRows = orderRows.map(
+            (orderRow) => updatedMap.get(orderRow.id) || orderRow,
+        );
+        const realtimeOrders =
+            updatedMap.size > 0
+                ? await formatOrdersWithRelations(client, [...updatedMap.values()])
+                : [];
+        const formattedAll = mergedOrderRows.map(
+            (row) => realtimeOrders.find((o) => o.id === row.id) || formatOrder(row, [], { table: null }),
+        );
 
         return {
-            order: formatOrder(finalOrderRow, itemsMap.get(finalOrderRow.id) || [], { table }),
+            isGroup,
+            order: formattedAll[0],
+            orders: formattedAll,
+            realtimeOrders,
             payment: updatedPayRes.rows[0],
-            eventType,
+            eventType: realtimeOrders.length > 0 ? 'payment:status_updated' : null,
         };
     });
 }
 
 /**
  * Memproses HTTP notification webhook dari server Midtrans secara terverifikasi dan idempoten.
+ * Mendukung pembayaran satuan maupun grup meja.
  */
 async function handleMidtransWebhook(payload) {
     if (!payload || typeof payload !== 'object') {
@@ -820,15 +1098,51 @@ async function handleMidtransWebhook(payload) {
         rawNotification: payload,
     });
 
+    if (result.isGroup) {
+        const orderCodes = result.orders.map((order) => order.order_code);
+        return {
+            responseData: {
+                group_payment_code: result.payment.midtrans_order_id,
+                order_code: orderCodes[0] || result.payment.midtrans_order_id,
+                order_codes: orderCodes,
+                payment_status: result.orders[0]?.payment_status || PAYMENT_STATUSES.BELUM_BAYAR,
+                order_status:
+                    result.orders[0]?.order_status || ORDER_STATUSES.MENUNGGU_PEMBAYARAN,
+            },
+            realtimeOrders: result.realtimeOrders,
+            eventType: result.eventType,
+        };
+    }
+
     return {
         responseData: {
             order_code: result.order.order_code,
             payment_status: result.order.payment_status,
             order_status: result.order.order_status,
         },
-        realtimeOrder: result.eventType ? result.order : null,
+        realtimeOrders: result.realtimeOrders,
         eventType: result.eventType,
     };
+}
+
+async function fetchMidtransStatusOrPending(midtransOrderId, fallbackErrorMessage) {
+    try {
+        const statusRes = await midtransGateway.getTransactionStatus(midtransOrderId);
+        return { isPending404: false, statusRes };
+    } catch (err) {
+        if (err instanceof AppError) {
+            throw err;
+        }
+
+        const midtransHttpStatus = Number(
+            err?.httpStatusCode ?? err?.ApiResponse?.status_code ?? 0,
+        );
+        if (midtransHttpStatus === 404) {
+            return { isPending404: true, statusRes: null };
+        }
+
+        throw new AppError(fallbackErrorMessage, 502);
+    }
 }
 
 /**
@@ -852,7 +1166,7 @@ async function checkMidtransPaymentStatus(orderCodeOrId) {
     const paymentRes = await pool.query(
         `SELECT *
          FROM payments
-         WHERE order_id = $1
+         WHERE (order_id = $1 OR (group_order_ids IS NOT NULL AND $1 = ANY(group_order_ids)))
            AND midtrans_order_id IS NOT NULL
          ORDER BY created_at DESC, id DESC
          LIMIT 1`,
@@ -877,40 +1191,28 @@ async function checkMidtransPaymentStatus(orderCodeOrId) {
                 payment_status: orderRow.payment_status,
                 order_status: orderRow.order_status,
             },
-            realtimeOrder: null,
+            realtimeOrders: [],
             eventType: null,
         };
     }
 
-    let statusRes;
-    try {
-        statusRes = await midtransGateway.getTransactionStatus(latestPayment.midtrans_order_id);
-    } catch (err) {
-        if (err instanceof AppError) {
-            throw err;
-        }
+    const { isPending404, statusRes } = await fetchMidtransStatusOrPending(
+        latestPayment.midtrans_order_id,
+        'Gagal memeriksa status pembayaran ke Midtrans. Silakan coba beberapa saat lagi.',
+    );
 
-        const midtransHttpStatus = Number(
-            err?.httpStatusCode ?? err?.ApiResponse?.status_code ?? 0,
-        );
-        if (midtransHttpStatus === 404) {
-            return {
-                responseData: {
-                    order_code: orderRow.order_code,
-                    midtrans_order_id: latestPayment.midtrans_order_id,
-                    transaction_status: 'pending',
-                    payment_status: orderRow.payment_status,
-                    order_status: orderRow.order_status,
-                },
-                realtimeOrder: null,
-                eventType: null,
-            };
-        }
-
-        throw new AppError(
-            'Gagal memeriksa status pembayaran ke Midtrans. Silakan coba beberapa saat lagi.',
-            502,
-        );
+    if (isPending404) {
+        return {
+            responseData: {
+                order_code: orderRow.order_code,
+                midtrans_order_id: latestPayment.midtrans_order_id,
+                transaction_status: 'pending',
+                payment_status: orderRow.payment_status,
+                order_status: orderRow.order_status,
+            },
+            realtimeOrders: [],
+            eventType: null,
+        };
     }
 
     const updated = await applyMidtransStatusUpdate({
@@ -921,15 +1223,112 @@ async function checkMidtransPaymentStatus(orderCodeOrId) {
         rawNotification: statusRes,
     });
 
+    const syncedOrder = updated.orders.find((o) => o.id === orderRow.id) || updated.order;
+
     return {
         responseData: {
-            order_code: updated.order.order_code,
+            order_code: syncedOrder.order_code,
             midtrans_order_id: latestPayment.midtrans_order_id,
             transaction_status: String(statusRes.transaction_status || updated.payment.status),
-            payment_status: updated.order.payment_status,
-            order_status: updated.order.order_status,
+            payment_status: syncedOrder.payment_status,
+            order_status: syncedOrder.order_status,
         },
-        realtimeOrder: updated.eventType ? updated.order : null,
+        realtimeOrders: updated.realtimeOrders,
+        eventType: updated.eventType,
+    };
+}
+
+/**
+ * Mengecek ulang status transaksi grup Midtrans ke Status API dan menyinkronkan semua pesanan grup.
+ */
+async function checkGroupMidtransPaymentStatus(groupPaymentCode) {
+    const normalizedCode = String(groupPaymentCode || '').trim();
+    const paymentRes = await pool.query(
+        `SELECT *
+         FROM payments
+         WHERE UPPER(midtrans_order_id) = UPPER($1)
+           AND group_order_ids IS NOT NULL
+         LIMIT 1`,
+        [normalizedCode],
+    );
+
+    if (paymentRes.rows.length === 0) {
+        throw new AppError('Transaksi pembayaran grup Midtrans tidak ditemukan.', 404);
+    }
+
+    const groupPayment = paymentRes.rows[0];
+    const ordersRes = await pool.query(
+        `SELECT *
+         FROM orders
+         WHERE id = ANY($1::uuid[])
+           AND data_source = 'live'
+         ORDER BY created_at ASC`,
+        [groupPayment.group_order_ids],
+    );
+
+    const groupOrders = ordersRes.rows;
+    const orderCodes = groupOrders.map((order) => order.order_code);
+    const allAlreadyPaid =
+        groupOrders.length > 0 &&
+        groupOrders.every((order) => order.payment_status === PAYMENT_STATUSES.LUNAS);
+
+    if (allAlreadyPaid) {
+        return {
+            responseData: {
+                group_payment_code: groupPayment.midtrans_order_id,
+                transaction_status:
+                    groupPayment.status === PAYMENT_RECORD_STATUSES.PAID
+                        ? 'settlement'
+                        : groupPayment.status,
+                payment_status: PAYMENT_STATUSES.LUNAS,
+                order_codes: orderCodes,
+            },
+            realtimeOrders: [],
+            eventType: null,
+        };
+    }
+
+    const { isPending404, statusRes } = await fetchMidtransStatusOrPending(
+        groupPayment.midtrans_order_id,
+        'Gagal memeriksa status pembayaran grup ke Midtrans. Silakan coba beberapa saat lagi.',
+    );
+
+    if (isPending404) {
+        return {
+            responseData: {
+                group_payment_code: groupPayment.midtrans_order_id,
+                transaction_status: 'pending',
+                payment_status: groupOrders[0]?.payment_status || PAYMENT_STATUSES.BELUM_BAYAR,
+                order_codes: orderCodes,
+            },
+            realtimeOrders: [],
+            eventType: null,
+        };
+    }
+
+    const updated = await applyMidtransStatusUpdate({
+        midtransOrderId: groupPayment.midtrans_order_id,
+        midtransTransactionId: statusRes.transaction_id ? String(statusRes.transaction_id) : null,
+        transactionStatus: statusRes.transaction_status,
+        fraudStatus: statusRes.fraud_status || null,
+        rawNotification: statusRes,
+    });
+
+    const syncedOrderCodes = updated.orders.map((order) => order.order_code);
+    const aggregatePaymentStatus = updated.orders.every(
+        (order) => order.payment_status === PAYMENT_STATUSES.LUNAS,
+    )
+        ? PAYMENT_STATUSES.LUNAS
+        : updated.orders[0]?.payment_status || PAYMENT_STATUSES.BELUM_BAYAR;
+
+    return {
+        responseData: {
+            group_payment_code: groupPayment.midtrans_order_id,
+            transaction_status: String(statusRes.transaction_status || updated.payment.status),
+            payment_status: aggregatePaymentStatus,
+            order_codes: syncedOrderCodes,
+        },
+        realtimeOrders: updated.realtimeOrders,
         eventType: updated.eventType,
     };
 }
@@ -938,6 +1337,8 @@ module.exports = {
     confirmCashierOrder,
     confirmCashierTable,
     createMidtransPayment,
+    createGroupMidtransPayment,
     handleMidtransWebhook,
     checkMidtransPaymentStatus,
+    checkGroupMidtransPaymentStatus,
 };

@@ -85,6 +85,7 @@ function formatOrder(row, items = [], options = {}) {
         payment_method: row.payment_method,
         payment_status: row.payment_status,
         order_status: row.order_status,
+        pay_separately: Boolean(row.pay_separately),
         total_amount: Number(row.total_amount),
         items,
         status_history: Array.isArray(row.status_history) ? row.status_history : [],
@@ -345,6 +346,8 @@ async function createOrder(payload) {
             payload.packaging_type.trim()
                 ? payload.packaging_type.trim()
                 : null;
+        const paySeparately =
+            payload.order_type === ORDER_TYPES.MEJA ? Boolean(payload.pay_separately) : false;
 
         const orderRes = await client.query(
             `INSERT INTO orders (
@@ -362,9 +365,10 @@ async function createOrder(payload) {
                 status_history,
                 data_source,
                 created_at,
-                updated_at
+                updated_at,
+                pay_separately
              )
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, 'live', $13, $13)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, 'live', $13, $13, $14)
              RETURNING *`,
             [
                 orderCode,
@@ -380,6 +384,7 @@ async function createOrder(payload) {
                 totalAmount,
                 JSON.stringify(initialHistory),
                 nowIso,
+                paySeparately,
             ],
         );
 
@@ -388,6 +393,19 @@ async function createOrder(payload) {
 
         return formatOrder(orderRow, insertedItems, { table });
     });
+}
+
+async function loadLatestPaymentSummary(dbClient, orderId) {
+    const paymentRes = await dbClient.query(
+        `SELECT id, method, status, amount, midtrans_order_id, snap_token, redirect_url, qris_url, paid_at, created_at
+         FROM payments
+         WHERE order_id = $1
+            OR (group_order_ids IS NOT NULL AND $1 = ANY(group_order_ids))
+         ORDER BY created_at DESC, id DESC
+         LIMIT 1`,
+        [orderId],
+    );
+    return formatPaymentSummary(paymentRes.rows[0]);
 }
 
 /**
@@ -409,21 +427,12 @@ async function getOrderByCodeOrId(orderCodeOrId) {
     }
 
     const orderRow = orderRes.rows[0];
-    const [itemsMap, paymentRes] = await Promise.all([
+    const [itemsMap, payment] = await Promise.all([
         loadOrderItemsByOrderIds(pool, [orderRow.id]),
-        pool.query(
-            `SELECT id, method, status, amount, midtrans_order_id, snap_token, redirect_url, qris_url, paid_at, created_at
-             FROM payments
-             WHERE order_id = $1
-             ORDER BY created_at DESC
-             LIMIT 1`,
-            [orderRow.id],
-        ),
+        loadLatestPaymentSummary(pool, orderRow.id),
     ]);
 
-    return formatOrder(orderRow, itemsMap.get(orderRow.id) || [], {
-        payment: formatPaymentSummary(paymentRes.rows[0]),
-    });
+    return formatOrder(orderRow, itemsMap.get(orderRow.id) || [], { payment });
 }
 
 /**
@@ -592,15 +601,68 @@ async function updateOrderPaymentMethod(orderCodeOrId, nextMethod) {
         );
 
         const updatedRow = updatedRes.rows[0];
-        const [table, itemsMap] = await Promise.all([
-            fetchTableSummary(client, updatedRow.table_id),
-            loadOrderItemsByOrderIds(client, [updatedRow.id]),
-        ]);
+        const table = await fetchTableSummary(client, updatedRow.table_id);
+        const itemsMap = await loadOrderItemsByOrderIds(client, [updatedRow.id]);
 
         return {
             order: formatOrder(updatedRow, itemsMap.get(updatedRow.id) || [], { table }),
             previousMethod,
         };
+    });
+}
+
+/**
+ * Mengubah pilihan bayar grup vs bayar sendiri (pay_separately) pada pesanan meja yang belum dibayar.
+ */
+async function updateOrderSplit(orderCodeOrId, paySeparately) {
+    return withTransaction(async (client) => {
+        const lookup = buildOrderLookupCondition(orderCodeOrId, 1);
+        const existingRes = await client.query(
+            `SELECT *
+             FROM orders
+             WHERE ${lookup.clause}
+             LIMIT 1
+             FOR UPDATE`,
+            [lookup.param],
+        );
+
+        if (existingRes.rows.length === 0) {
+            throw new AppError('Pesanan tidak ditemukan.', 404);
+        }
+
+        const existing = existingRes.rows[0];
+        if (existing.order_type !== ORDER_TYPES.MEJA) {
+            throw new AppError(
+                'Pilihan bayar terpisah hanya berlaku untuk pesanan di meja.',
+                409,
+            );
+        }
+
+        if (
+            existing.payment_status === PAYMENT_STATUSES.LUNAS ||
+            existing.order_status !== ORDER_STATUSES.MENUNGGU_PEMBAYARAN
+        ) {
+            const reason =
+                existing.payment_status === PAYMENT_STATUSES.LUNAS
+                    ? 'Pesanan sudah dibayar, pilihan bayar tidak bisa diubah.'
+                    : 'Pesanan tidak lagi menunggu pembayaran, pilihan bayar tidak bisa diubah.';
+            throw new AppError(reason, 409);
+        }
+
+        const updatedRes = await client.query(
+            `UPDATE orders
+             SET pay_separately = $1
+             WHERE id = $2
+             RETURNING *`,
+            [Boolean(paySeparately), existing.id],
+        );
+
+        const updatedRow = updatedRes.rows[0];
+        const table = await fetchTableSummary(client, updatedRow.table_id);
+        const itemsMap = await loadOrderItemsByOrderIds(client, [updatedRow.id]);
+        const payment = await loadLatestPaymentSummary(client, updatedRow.id);
+
+        return formatOrder(updatedRow, itemsMap.get(updatedRow.id) || [], { table, payment });
     });
 }
 
@@ -671,10 +733,8 @@ async function updateOrderStatus(orderId, nextStatus, actorUser) {
         );
 
         const updatedRow = updatedRes.rows[0];
-        const [table, itemsMap] = await Promise.all([
-            fetchTableSummary(client, updatedRow.table_id),
-            loadOrderItemsByOrderIds(client, [updatedRow.id]),
-        ]);
+        const table = await fetchTableSummary(client, updatedRow.table_id);
+        const itemsMap = await loadOrderItemsByOrderIds(client, [updatedRow.id]);
 
         return formatOrder(updatedRow, itemsMap.get(updatedRow.id) || [], {
             table,
@@ -696,5 +756,6 @@ module.exports = {
     listTableOrders,
     listStaffOrders,
     updateOrderPaymentMethod,
+    updateOrderSplit,
     updateOrderStatus,
 };

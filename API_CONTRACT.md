@@ -193,6 +193,7 @@ Menampilkan daftar pesanan **live yang masih aktif** pada meja tertentu agar beb
           "payment_method": "kasir",
           "payment_status": "lunas",
           "order_status": "diproses",
+          "pay_separately": false,
           "total_amount": 45000,
           "items": [
             {
@@ -321,6 +322,7 @@ Membuat pesanan baru dari pelanggan (makan di meja atau bungkus).
     "note": "Mohon antar minuman dulu",
     "packaging_type": null,
     "payment_method": "midtrans",
+    "pay_separately": false,
     "items": [
       {
         "menu_id": "660e8400-e29b-41d4-a716-446655440003",
@@ -331,7 +333,7 @@ Membuat pesanan baru dari pelanggan (makan di meja atau bungkus).
     ]
   }
   ```
-  - Field opsional: `customer_name` (default `""`), `guest_count` (default `1`), `note` (default `""`), `packaging_type` (khusus `bungkus`, opsional), `items[].variant_name` (`null` jika menu tanpa varian), `items[].note` (default `""`).
+  - Field opsional: `customer_name` (default `""`), `guest_count` (default `1`), `note` (default `""`), `packaging_type` (khusus `bungkus`, opsional), `pay_separately` (boolean, default `false`; dipaksa `false` untuk `order_type = 'bungkus'`), `items[].variant_name` (`null` jika menu tanpa varian), `items[].note` (default `""`).
   - Nilai `payment_method` yang diterima dari pelanggan: `"midtrans"` | `"kasir"`.
 
 - **Response `201 Created`:**
@@ -356,6 +358,7 @@ Membuat pesanan baru dari pelanggan (makan di meja atau bungkus).
       "payment_method": "midtrans",
       "payment_status": "belum_bayar",
       "order_status": "menunggu_pembayaran",
+      "pay_separately": false,
       "total_amount": 26000,
       "items": [
         {
@@ -475,6 +478,22 @@ Mengubah metode bayar pesanan yang **belum lunas** (misalnya pelanggan batal bay
 - **Response `200 OK`:** Objek order terbaru.
 - **Error:** `404` (order tidak ada), `409` (order sudah `lunas` atau `dibatalkan`), `422` (metode tidak valid).
 
+#### `PATCH /api/v1/orders/:order_code/split` *(Publik)*
+
+Mengubah pilihan pembayaran grup (`pay_separately = false`) vs bayar sendiri (`pay_separately = true`) pada pesanan meja yang belum dibayar.
+
+- **Aturan Bisnis:**
+  - Hanya berlaku untuk pesanan `order_type = 'meja'` dengan `payment_status != 'lunas'` dan `order_status = 'menunggu_pembayaran'`.
+  - Setelah berhasil, backend memancarkan event Socket.io `order:split_updated` ke room `table:<code>`, `order:<order_code>`, dan `cashier`.
+- **Request Body:**
+  ```json
+  {
+    "pay_separately": true
+  }
+  ```
+- **Response `200 OK`:** Objek order lengkap terbaru (sama dengan `GET /api/v1/orders/:order_code`).
+- **Error:** `404` (order tidak ada), `409` (`"Pesanan sudah dibayar, pilihan bayar tidak bisa diubah."` / bukan pesanan meja / sudah dibatalkan), `422` (`pay_separately` tidak valid).
+
 #### `POST /api/v1/payments/midtrans` *(Publik)*
 
 Membuat transaksi pembayaran Midtrans Sandbox (Snap / QRIS) dengan **batas waktu bayar (countdown) 5 menit**.
@@ -507,9 +526,49 @@ Membuat transaksi pembayaran Midtrans Sandbox (Snap / QRIS) dengan **batas waktu
   ```
 - **Error:** `404` (order tidak ada), `409` (order sudah `lunas` atau `dibatalkan`), `502` (Midtrans sandbox gagal).
 
+#### `POST /api/v1/payments/midtrans/table/:code` *(Publik)*
+
+Membuat satu transaksi Midtrans Snap gabungan untuk seluruh pesanan grup (`pay_separately = false`, `order_status = 'menunggu_pembayaran'`, `payment_status != 'lunas'`) pada satu meja.
+
+- **Path Param:** `code` (`string`, contoh `M01`)
+- **Response `201 Created`:**
+  ```json
+  {
+    "status": "success",
+    "message": "Transaksi Midtrans grup berhasil dibuat.",
+    "data": {
+      "group_payment_code": "GRP-M01-20261219-0001",
+      "order_codes": ["ORD-20261219-0001", "ORD-20261219-0002"],
+      "total_amount": 45000,
+      "snap_token": "66e4fa55-fdac-4ef9-91b5-733b97d1b86c",
+      "redirect_url": "https://app.sandbox.midtrans.com/snap/v2/vtweb/66e4fa55-fdac-4ef9-91b5-733b97d1b86c",
+      "expires_at": "2026-12-19T12:15:00.000Z"
+    }
+  }
+  ```
+- **Error:** `404` (meja tidak ditemukan), `409` (`"Tidak ada tagihan grup di meja ini."`), `502` (Midtrans sandbox gagal).
+
+#### `GET /api/v1/payments/midtrans/table-payments/:group_payment_code/status` *(Publik)*
+
+Mengecek ulang status transaksi grup Midtrans langsung ke Midtrans Status API dan menyinkronkan seluruh pesanan pada grup tersebut. Jika `settlement`/`capture`, semua pesanan grup menjadi `lunas` + `diterima` dan memancarkan `order:paid`.
+
+- **Response `200 OK`:**
+  ```json
+  {
+    "status": "success",
+    "message": "Status pembayaran grup berhasil disinkronkan.",
+    "data": {
+      "group_payment_code": "GRP-M01-20261219-0001",
+      "transaction_status": "settlement",
+      "payment_status": "lunas",
+      "order_codes": ["ORD-20261219-0001", "ORD-20261219-0002"]
+    }
+  }
+  ```
+
 #### `POST /api/v1/payments/midtrans/webhook` *(Publik — Khusus Server Midtrans)*
 
-Menerima HTTP notification dari server Midtrans saat status transaksi berubah.
+Menerima HTTP notification dari server Midtrans saat status transaksi berubah (mendukung transaksi satuan maupun pembayaran grup `GRP-...`).
 
 - **Keamanan & Idempotensi (Wajib):**
   1. Verifikasi `signature_key` dari body Midtrans:
@@ -584,10 +643,19 @@ Kasir menandai pesanan `bayar di kasir` sebagai **Lunas** dan langsung mengirimn
 
 #### `POST /api/v1/payments/cashier/table/:code/confirm` *(JWT: `kasir`, `admin`)*
 
-Melunaskan seluruh pesanan aktif berstatus `menunggu_pembayaran` pada satu meja sekaligus (pembayaran gabungan rombongan di kasir).
+Melunaskan seluruh pesanan **grup** (`pay_separately = false`) yang masih berstatus `menunggu_pembayaran` pada satu meja sekaligus. Pesanan dengan `pay_separately = true` tidak ikut dilunaskan kecuali dikirim `{ "include_separate": true }`.
 
-- **Request Body (Opsional):** `{ "cash_received": 150000 }` (jika diisi, wajib `>= total_combined_amount`).
-- **Response `200 OK`:** Daftar `order_code` yang dilunaskan, `total_amount`, `cash_received`, dan `cash_change`.
+- **Request Body (Opsional):**
+  ```json
+  {
+    "cash_received": 150000,
+    "include_separate": false
+  }
+  ```
+  - Jika `cash_received` diisi, wajib `>= total_combined_amount`.
+  - Jika `include_separate = true`, seluruh pesanan menunggu pembayaran pada meja ikut dilunaskan.
+- **Response `200 OK`:** Objek ringkasan berisi `table`, `orders` (daftar `order_code` yang dilunasi), `order_codes` (alias kompatibilitas), `confirmed_count`, `total_amount`, `cash_received`, `cash_change`, dan `paid_at`.
+- **Error:** `404` (meja tidak ditemukan), `409` (`"Tidak ada tagihan grup di meja ini."`), `422` (`cash_received < total_amount`).
 
 ---
 
@@ -970,6 +1038,7 @@ Dipancarkan saat pesanan baru berhasil dibuat melalui `POST /api/v1/orders`.
     "payment_method": "kasir",
     "payment_status": "belum_bayar",
     "order_status": "menunggu_pembayaran",
+    "pay_separately": false,
     "total_amount": 26000,
     "items": [
       { "menu_name": "Indomie", "variant_name": "Goreng", "quantity": 2, "subtotal": 26000 }
@@ -1056,6 +1125,21 @@ Dipancarkan global (`io.emit`) saat admin mengubah status ketersediaan menu (`is
     "name": "Wedang Uwuh BuNgadi",
     "is_available": false,
     "updated_at": "2026-12-17T14:10:00.000Z"
+  }
+  ```
+
+#### 6. `order:split_updated`
+
+Dipancarkan saat pelanggan mengubah pilihan `pay_separately` melalui `PATCH /api/v1/orders/:order_code/split`.
+
+- **Target Room:** `table:<table_code>`, `order:<order_code>`, dan `cashier`
+- **Payload:**
+  ```json
+  {
+    "id": "770e8400-e29b-41d4-a716-446655440011",
+    "order_code": "ORD-20261217-0002",
+    "table": { "id": "550e8400-...", "code": "M01", "name": "Meja 1" },
+    "pay_separately": true
   }
   ```
 

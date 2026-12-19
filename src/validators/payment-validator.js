@@ -24,10 +24,22 @@ const cashierTableConfirmSchema = Joi.object({
         'number.integer': 'cash_received harus berupa bilangan bulat Rupiah.',
         'number.min': 'cash_received tidak boleh bernilai negatif.',
     }),
+    include_separate: Joi.boolean().default(false).messages({
+        'boolean.base': 'include_separate harus berupa boolean (true/false).',
+    }),
+});
+
+const groupPaymentCodeParamSchema = Joi.object({
+    group_payment_code: Joi.string().trim().min(1).max(60).required().messages({
+        'string.empty': 'group_payment_code wajib diisi.',
+        'string.max': 'group_payment_code maksimal 60 karakter.',
+        'any.required': 'group_payment_code wajib diisi.',
+    }),
 });
 
 module.exports = {
     createMidtransPaymentSchema,
+    groupPaymentCodeParamSchema,
     cashierOrderConfirmSchema,
     cashierTableConfirmSchema,
 };
