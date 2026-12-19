@@ -7,6 +7,11 @@ const {
     VALID_PAYMENT_STATUSES,
     VALID_ORDER_STATUSES,
 } = require('../constants/order');
+const {
+    ANALYTICS_DATA_SOURCES,
+    VALID_ANALYTICS_DATA_SOURCES,
+} = require('../constants/analytics');
+const { createCalendarDateParser, validateDateRange } = require('./common-validator');
 
 function createEnumListParser(validValues, fieldLabel) {
     return (value, helpers) => {
@@ -31,28 +36,14 @@ function createEnumListParser(validValues, fieldLabel) {
     };
 }
 
+const calendarDateParser = createCalendarDateParser('date');
+
 function parseDateFilter(value, helpers) {
     const trimmed = value.trim();
     if (trimmed.toLowerCase() === 'all') {
         return 'all';
     }
-
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
-        return helpers.message("Format date harus 'YYYY-MM-DD' atau 'all'.");
-    }
-
-    const [year, month, day] = trimmed.split('-').map(Number);
-    const parsed = new Date(Date.UTC(year, month - 1, day));
-    if (
-        Number.isNaN(parsed.getTime()) ||
-        parsed.getUTCFullYear() !== year ||
-        parsed.getUTCMonth() !== month - 1 ||
-        parsed.getUTCDate() !== day
-    ) {
-        return helpers.message('Tanggal pada parameter date tidak valid.');
-    }
-
-    return trimmed;
+    return calendarDateParser(trimmed, helpers);
 }
 
 const orderItemSchema = Joi.object({
@@ -178,8 +169,36 @@ const listOrdersQuerySchema = Joi.object({
         'string.guid': 'table_id harus berupa UUID yang valid.',
     }),
     date: Joi.string().trim().custom(parseDateFilter, 'date filter parser'),
+    start_date: Joi.string()
+        .trim()
+        .custom(createCalendarDateParser('start_date'), 'start_date parser'),
+    end_date: Joi.string()
+        .trim()
+        .custom(createCalendarDateParser('end_date'), 'end_date parser'),
+    data_source: Joi.string()
+        .trim()
+        .lowercase()
+        .valid(...VALID_ANALYTICS_DATA_SOURCES)
+        .default(ANALYTICS_DATA_SOURCES.LIVE)
+        .messages({
+            'any.only': `data_source harus salah satu dari: ${VALID_ANALYTICS_DATA_SOURCES.join(', ')}.`,
+        }),
+    page: Joi.number().integer().min(1).messages({
+        'number.base': 'page harus berupa angka.',
+        'number.integer': 'page harus berupa bilangan bulat.',
+        'number.min': 'page minimal 1.',
+    }),
+    limit: Joi.number().integer().min(1).max(200).messages({
+        'number.base': 'limit harus berupa angka.',
+        'number.integer': 'limit harus berupa bilangan bulat.',
+        'number.min': 'limit minimal 1.',
+        'number.max': 'limit maksimal 200.',
+    }),
+    sort: Joi.string().trim().lowercase().valid('asc', 'desc').messages({
+        'any.only': 'sort harus berupa asc atau desc.',
+    }),
     search: Joi.string().trim().allow(''),
-});
+}).custom(validateDateRange, 'date range validation');
 
 const updateOrderStatusSchema = Joi.object({
     order_status: Joi.string()

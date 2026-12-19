@@ -3,6 +3,7 @@ const AppError = require('../utils/app-error');
 const { withTransaction } = require('../utils/db-transaction');
 const { isValidUuid } = require('../validators/common-validator');
 const { STAFF_ROLES } = require('../constants/auth');
+const { ANALYTICS_DATA_SOURCES, WIB_TIMEZONE } = require('../constants/analytics');
 const {
     ORDER_TYPES,
     PAYMENT_STATUSES,
@@ -86,6 +87,7 @@ function formatOrder(row, items = [], options = {}) {
         payment_status: row.payment_status,
         order_status: row.order_status,
         total_amount: Number(row.total_amount),
+        data_source: row.data_source || ANALYTICS_DATA_SOURCES.LIVE,
         items,
         status_history: Array.isArray(row.status_history) ? row.status_history : [],
         paid_at: toIsoOrNull(row.paid_at),
@@ -492,11 +494,27 @@ async function listTableOrders(tableCode, filters = {}) {
 }
 
 /**
- * Mengambil daftar antrean pesanan live untuk staf (dapur hanya melihat yang sudah lunas).
+ * Mengambil daftar pesanan untuk staf (default antrean live hari ini; admin dapat
+ * memfilter data_source = 'sintetis' | 'all', start_date/end_date WIB, serta pagination).
  */
 async function listStaffOrders(filters = {}, actorUser) {
-    const conditions = ["o.data_source = 'live'"];
+    const dataSource = filters.data_source || ANALYTICS_DATA_SOURCES.LIVE;
+    if (actorUser.role !== STAFF_ROLES.ADMIN && dataSource !== ANALYTICS_DATA_SOURCES.LIVE) {
+        throw new AppError(
+            'Hanya admin yang dapat mengakses data pesanan historis atau gabungan.',
+            403,
+        );
+    }
+
+    const conditions = [];
     const values = [];
+
+    if (dataSource === ANALYTICS_DATA_SOURCES.LIVE) {
+        conditions.push("o.data_source = 'live'");
+    } else if (dataSource === ANALYTICS_DATA_SOURCES.SINTETIS) {
+        values.push(ANALYTICS_DATA_SOURCES.SINTETIS);
+        conditions.push(`o.data_source = $${values.length}`);
+    }
 
     if (actorUser.role === STAFF_ROLES.DAPUR) {
         values.push(PAYMENT_STATUSES.LUNAS);
@@ -526,10 +544,26 @@ async function listStaffOrders(filters = {}, actorUser) {
         conditions.push(`o.table_id = $${values.length}`);
     }
 
-    if (filters.date !== 'all') {
-        const targetDate = filters.date || getWibDateString();
-        values.push(targetDate);
-        conditions.push(`(o.created_at AT TIME ZONE 'Asia/Jakarta')::date = $${values.length}::date`);
+    const hasCustomRange = Boolean(filters.start_date || filters.end_date);
+    if (hasCustomRange) {
+        if (filters.start_date) {
+            values.push(filters.start_date);
+            conditions.push(
+                `o.created_at >= ($${values.length}::date::timestamp AT TIME ZONE '${WIB_TIMEZONE}')`,
+            );
+        }
+        if (filters.end_date) {
+            values.push(filters.end_date);
+            conditions.push(
+                `o.created_at < (($${values.length}::date + 1)::timestamp AT TIME ZONE '${WIB_TIMEZONE}')`,
+            );
+        }
+    } else if (filters.date && filters.date !== 'all') {
+        values.push(filters.date);
+        conditions.push(`(o.created_at AT TIME ZONE '${WIB_TIMEZONE}')::date = $${values.length}::date`);
+    } else if (!filters.date && dataSource === ANALYTICS_DATA_SOURCES.LIVE) {
+        values.push(getWibDateString());
+        conditions.push(`(o.created_at AT TIME ZONE '${WIB_TIMEZONE}')::date = $${values.length}::date`);
     }
 
     if (typeof filters.search === 'string' && filters.search.trim()) {
@@ -539,23 +573,70 @@ async function listStaffOrders(filters = {}, actorUser) {
         );
     }
 
-    const ordersRes = await pool.query(
-        `SELECT o.*, t.code AS table_code, t.name AS table_name
-         FROM orders o
-         LEFT JOIN tables t ON t.id = o.table_id
-         WHERE ${conditions.join(' AND ')}
-         ORDER BY o.created_at ASC`,
-        values,
-    );
+    const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const isPaginated =
+        filters.page !== undefined ||
+        filters.limit !== undefined ||
+        dataSource !== ANALYTICS_DATA_SOURCES.LIVE;
+    const sortDir = (
+        filters.sort || (dataSource !== ANALYTICS_DATA_SOURCES.LIVE ? 'desc' : 'asc')
+    ).toUpperCase();
+
+    if (!isPaginated) {
+        const ordersRes = await pool.query(
+            `SELECT o.*, t.code AS table_code, t.name AS table_name
+             FROM orders o
+             LEFT JOIN tables t ON t.id = o.table_id
+             ${whereSql}
+             ORDER BY o.created_at ${sortDir}`,
+            values,
+        );
+
+        const orderIds = ordersRes.rows.map((row) => row.id);
+        const itemsMap = await loadOrderItemsByOrderIds(pool, orderIds);
+        const includeCashierFields = actorUser.role !== STAFF_ROLES.DAPUR;
+
+        return {
+            orders: ordersRes.rows.map((row) =>
+                formatOrder(row, itemsMap.get(row.id) || [], { includeCashierFields }),
+            ),
+        };
+    }
+
+    const page = filters.page || 1;
+    const limit = filters.limit || 50;
+    const offset = (page - 1) * limit;
+    const limitPlaceholder = `$${values.length + 1}`;
+    const offsetPlaceholder = `$${values.length + 2}`;
+
+    const [countRes, ordersRes] = await Promise.all([
+        pool.query(`SELECT COUNT(*)::int AS total FROM orders o ${whereSql}`, values),
+        pool.query(
+            `SELECT o.*, t.code AS table_code, t.name AS table_name
+             FROM orders o
+             LEFT JOIN tables t ON t.id = o.table_id
+             ${whereSql}
+             ORDER BY o.created_at ${sortDir}, o.id ${sortDir}
+             LIMIT ${limitPlaceholder} OFFSET ${offsetPlaceholder}`,
+            [...values, limit, offset],
+        ),
+    ]);
 
     const orderIds = ordersRes.rows.map((row) => row.id);
     const itemsMap = await loadOrderItemsByOrderIds(pool, orderIds);
     const includeCashierFields = actorUser.role !== STAFF_ROLES.DAPUR;
+    const total = Number(countRes.rows[0]?.total ?? 0);
 
     return {
         orders: ordersRes.rows.map((row) =>
             formatOrder(row, itemsMap.get(row.id) || [], { includeCashierFields }),
         ),
+        pagination: {
+            page,
+            limit,
+            total,
+            total_pages: total > 0 ? Math.ceil(total / limit) : 0,
+        },
     };
 }
 

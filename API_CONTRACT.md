@@ -639,17 +639,22 @@ Melunaskan seluruh pesanan aktif berstatus `menunggu_pembayaran` pada satu meja 
 
 #### `GET /api/v1/orders` *(JWT: `admin`, `kasir`, `dapur`)*
 
-Mengambil antrean pesanan `data_source = 'live'` untuk dashboard staf.
+Mengambil daftar pesanan untuk dashboard staf (default `data_source=live` hari ini; khusus `admin` dapat memilih `data_source=sintetis` atau `all` untuk menampilkan histori transaksi dataset DS).
 
 - **Query Params (Opsional):**
+  - `data_source` (`string`) — `live` *(default)* | `sintetis` | `all` *(nilai `sintetis`/`all` khusus `admin`; ditolak `403` untuk `kasir`/`dapur`)*.
   - `order_status` (`string`) — dukung multi-koma, mis. `?order_status=diterima,diproses,siap_diantar`.
   - `payment_status` (`string`) — mis. `belum_bayar` | `lunas`.
-  - `payment_method` (`string`) — mis. `kasir` | `midtrans`.
+  - `payment_method` (`string`) — mis. `kasir` | `midtrans` | `tunai` | `qris`.
   - `table_id` (`uuid`) — filter per meja.
-  - `date` (`YYYY-MM-DD`, zona WIB) — default hari ini; kirim `all` untuk semua tanggal live.
+  - `date` (`YYYY-MM-DD`, zona WIB) — default hari ini untuk `data_source=live`; kirim `all` untuk semua tanggal. *(Jika `data_source=sintetis`/`all` tanpa `date`/`start_date`/`end_date`, menampilkan seluruh tanggal dengan pagination).*
+  - `start_date` & `end_date` (`YYYY-MM-DD`, zona WIB) — rentang tanggal kustom (menimpa `date`).
+  - `page` (`integer`, min `1`, default `1` saat paginated) & `limit` (`integer`, `1`–`200`, default `50` saat `data_source` `sintetis`/`all`).
+  - `sort` (`asc` | `desc`) — default `asc` untuk antrean `live`, `desc` untuk `sintetis`/`all`.
   - `search` (`string`) — cari berdasarkan `order_code` atau `customer_name`.
+- **Response `200 OK`:** `{ "orders": [...], "pagination": { "page": 1, "limit": 50, "total": 10000, "total_pages": 200 } }` *(field `pagination` disertakan bila memakai `page`/`limit` atau `data_source` `sintetis`/`all`)*.
 - **Aturan Visibilitas Dapur:**
-  - Role `dapur` hanya melihat pesanan yang **sudah lunas** (`payment_status = 'lunas'` / status `diterima`, `diproses`, `siap_diantar`, `selesai`).
+  - Role `dapur` hanya melihat pesanan `live` yang **sudah lunas** (`payment_status = 'lunas'` / status `diterima`, `diproses`, `siap_diantar`, `selesai`).
 
 #### `PATCH /api/v1/orders/:id/status` *(JWT: `admin`, `kasir`, `dapur`)*
 
